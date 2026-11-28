@@ -839,8 +839,10 @@ function updateChart(jsondata) {
     var bankNumber = 0;
     let cellsInBank = 0;
 
-    // One colour for each bank, cycling through the --chart-bank-1..4 theme tokens
-    const bankPalette = [themeToken('chart-bank-1'), themeToken('chart-bank-2'), themeToken('chart-bank-3'), themeToken('chart-bank-4')];
+    // One colour for each bank, cycling through the --chart-bank-1..8 theme tokens.
+    // Neighbouring banks use clearly different hues so they can be told apart.
+    const bankPalette = [];
+    for (let i = 1; i <= 8; i++) { bankPalette.push(themeToken('chart-bank-' + i)); }
     const colours = [];
     for (let i = 0; i < 16; i++) { colours.push(bankPalette[i % bankPalette.length]); }
 

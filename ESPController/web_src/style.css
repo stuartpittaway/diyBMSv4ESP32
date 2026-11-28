@@ -64,9 +64,13 @@
 
   /* Charts (pagecode.js) */
   --chart-bank-1:#3d8be0;
-  --chart-bank-2:#2f6fb3;
-  --chart-bank-3:#8fb4d9;
-  --chart-bank-4:#6b7f99;
+  --chart-bank-2:#9bd24a;
+  --chart-bank-3:#8a7cf0;
+  --chart-bank-4:#25b9cf;
+  --chart-bank-5:#2e9e5b;
+  --chart-bank-6:#bb7ae6;
+  --chart-bank-7:#4f5fd0;
+  --chart-bank-8:#7fd1b9;
   --chart-bar:#3d8be0;
   --chart-bypass:#f0605a;
   --chart-highest:#f472b6;
@@ -131,9 +135,13 @@
   --progress-3:#0d9488;
 
   --chart-bank-1:#14a394;
-  --chart-bank-2:#2b8fd6;
-  --chart-bank-3:#6366f1;
-  --chart-bank-4:#5b7a99;
+  --chart-bank-2:#8a7cf0;
+  --chart-bank-3:#9bd24a;
+  --chart-bank-4:#3d8be0;
+  --chart-bank-5:#bb7ae6;
+  --chart-bank-6:#3fa75c;
+  --chart-bank-7:#4bc3e0;
+  --chart-bank-8:#5b6fd6;
   --chart-bar:#14a394;
   --chart-bypass:#f85149;
   --chart-highest:#f472b6;
@@ -198,9 +206,13 @@
   --progress-3:#1163cf;
 
   --chart-bank-1:#55a1ea;
-  --chart-bank-2:#33628f;
-  --chart-bank-3:#498fd0;
-  --chart-bank-4:#6d8ea0;
+  --chart-bank-2:#8fb348;
+  --chart-bank-3:#7d71d1;
+  --chart-bank-4:#3aa7b8;
+  --chart-bank-5:#3f8a56;
+  --chart-bank-6:#a56bc9;
+  --chart-bank-7:#4a56b3;
+  --chart-bank-8:#6fb8a0;
   --chart-bar:#55a1ea;
   --chart-bypass:#b44247;
   --chart-highest:#8c265d;
@@ -266,10 +278,14 @@
   --progress-2:#3b82e0;
   --progress-3:#185bb0;
 
-  --chart-bank-1:#6fa8ec;
-  --chart-bank-2:#a9c7ee;
-  --chart-bank-3:#8e9be0;
-  --chart-bank-4:#a7b4c4;
+  --chart-bank-1:#3b82d6;
+  --chart-bank-2:#7aa83a;
+  --chart-bank-3:#7a69d9;
+  --chart-bank-4:#1e9fb5;
+  --chart-bank-5:#2f8a4f;
+  --chart-bank-6:#a560d0;
+  --chart-bank-7:#4452b8;
+  --chart-bank-8:#4fae97;
   --chart-bar:#6fa8ec;
   --chart-bypass:#c9302c;
   --chart-highest:#e0609f;
