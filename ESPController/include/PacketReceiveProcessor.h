@@ -51,6 +51,7 @@ private:
   void ProcessReplyAdditionalSettings();
 };
 
-extern TaskHandle_t voltageandstatussnapshot_task_handle;
+extern TaskHandle_t updatetftdisplay_task_handle;
+extern bool _tft_screen_available;
 
 #endif

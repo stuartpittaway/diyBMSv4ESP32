@@ -76,9 +76,10 @@ bool PacketReceiveProcessor::ProcessReply(const PacketStruct *receivebuffer)
           // as we have a clean snapshot of voltages and statues
 
           ESP_LOGD(TAG, "Finished all reads");
-          if (voltageandstatussnapshot_task_handle != NULL)
+          if (_tft_screen_available && updatetftdisplay_task_handle != nullptr)
           {
-            xTaskNotify(voltageandstatussnapshot_task_handle, 0x00, eNotifyAction::eNoAction);
+            // Refresh the TFT display
+            xTaskNotify(updatetftdisplay_task_handle, 0x00, eNotifyAction::eNoAction);
           }
         }
         break;

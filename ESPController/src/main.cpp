@@ -168,8 +168,11 @@ TimerHandle_t led_off_timer;
 TimerHandle_t pulse_relay_off_timer;
 
 TaskHandle_t sdcardlog_task_handle = nullptr;
-TaskHandle_t sdcardlog_outputs_task_handle = nullptr;
-TaskHandle_t rule_state_change_task_handle = nullptr;
+// One task writes the output status log to the SD card and publishes rule state over MQTT,
+// wait for either of these notification bits (see output_events_task)
+TaskHandle_t output_events_task_handle = nullptr;
+static constexpr uint32_t OUTPUT_EVENT_SDCARD = 0x01;
+static constexpr uint32_t OUTPUT_EVENT_MQTT_RULES = 0x02;
 TaskHandle_t avrprog_task_handle = nullptr;
 TaskHandle_t enqueue_task_handle = nullptr;
 TaskHandle_t transmit_task_handle = nullptr;
@@ -177,7 +180,6 @@ TaskHandle_t replyqueue_task_handle = nullptr;
 TaskHandle_t lazy_task_handle = nullptr;
 TaskHandle_t rule_task_handle = nullptr;
 
-TaskHandle_t voltageandstatussnapshot_task_handle = nullptr;
 TaskHandle_t updatetftdisplay_task_handle = nullptr;
 TaskHandle_t periodic_task_handle = nullptr;
 TaskHandle_t interrupt_task_handle = nullptr;
@@ -232,22 +234,6 @@ void LED(uint8_t bits)
 
 // When triggered, the VOLTAGE and STATUS in the CellModuleInfo structure are accurate and consistant at this point in time.
 // Good point to apply rules and update screen/statistics
-[[noreturn]] void voltageandstatussnapshot_task(void *)
-{
-  for (;;)
-  {
-    // Wait until this task is triggered, when
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-    if (_tft_screen_available)
-    {
-      // Refresh the TFT display
-      xTaskNotify(updatetftdisplay_task_handle, 0x00, eNotifyAction::eNoAction);
-    }
-
-  } // end for
-}
-
 std::string ip4_to_string(const uint32_t ipaddr)
 {
   return std::to_string((uint8_t)(ipaddr))
@@ -695,18 +681,6 @@ void log_current_data_to_sdcard(const std::string &cmon_filename, const tm &time
   } // end for loop
 }
 
-// Triggered when
-[[noreturn]] void rule_state_change_task(void *)
-{
-  for (;;)
-  {
-    // Wait until this task is triggered https://www.freertos.org/ulTaskNotifyTake.html
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-    mqtt3(&rules, previousRelayState);
-  }
-}
-
 void sdcardlog_output(const std::string &filename, const tm &timeinfo)
 {
   if (!check_sdcard_freespace())
@@ -777,20 +751,29 @@ void sdcardlog_output(const std::string &filename, const tm &timeinfo)
   ESP_LOGI(TAG, "Output State logging");
 }
 
-// Writes a status log of the OUTPUT STATUES to the SD Card in CSV format
-[[noreturn]] void sdcardlog_outputs_task(void *)
+// Low priority worker for two jobs that are triggered by notification bits:
+//  - OUTPUT_EVENT_SDCARD: write a status log of the OUTPUT STATES to the SD Card in CSV format
+//  - OUTPUT_EVENT_MQTT_RULES: publish the rule/relay state over MQTT
+[[noreturn]] void output_events_task(void *)
 {
   for (;;)
   {
-    // Wait until this task is triggered https://www.freertos.org/ulTaskNotifyTake.html
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    // Wait until this task is triggered, and clear the bits we are about to handle
+    uint32_t events = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &events, portMAX_DELAY);
 
-    if (_sd_card_installed &&
+    if (events & OUTPUT_EVENT_MQTT_RULES)
+    {
+      mqtt3(&rules, previousRelayState);
+    }
+
+    if ((events & OUTPUT_EVENT_SDCARD) &&
+        _sd_card_installed &&
         !_avrsettings.programmingModeEnabled &&
         mysettings.loggingEnabled &&
         _controller_state == ControllerState::Running)
     {
-      ESP_LOGD(TAG, "sdcardlog_outputs_task");
+      ESP_LOGD(TAG, "output_events_task: SD card");
 
       struct tm timeinfo;
       // getLocalTime has delay() functions in it :-(
@@ -1451,7 +1434,7 @@ void pulse_relay_off(const TimerHandle_t)
   }
 
   // Fire task to record state of outputs to SD Card
-  xTaskNotify(sdcardlog_outputs_task_handle, 0x00, eNotifyAction::eNoAction);
+  xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
 }
 
 [[noreturn]] void rules_task(void *)
@@ -1533,13 +1516,13 @@ void pulse_relay_off(const TimerHandle_t)
     if (changes)
     {
       // Fire task to record state of outputs to SD Card
-      xTaskNotify(sdcardlog_outputs_task_handle, 0x00, eNotifyAction::eNoAction);
+      xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
     }
 
     if (changes || rules_working.anyRuleTriggered())
     {
       // A rule is TRUE or relay state has changed, so MQTT report it...
-      xTaskNotify(rule_state_change_task_handle, 0x00, eNotifyAction::eNoAction);
+      xTaskNotify(output_events_task_handle, OUTPUT_EVENT_MQTT_RULES, eSetBits);
     }
   }
 }
@@ -3435,7 +3418,7 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
       mqtt2(&receiveProc, &prg, prg.queueLength(), &rules);
 
       // Trigger mqtt3 as well (on a periodic schedule)
-      xTaskNotify(rule_state_change_task_handle, 0x00, eNotifyAction::eNoAction);
+      xTaskNotify(output_events_task_handle, OUTPUT_EVENT_MQTT_RULES, eSetBits);
 
       countdown_mqtt2 = 25;
     }
@@ -4026,7 +4009,7 @@ void resumeTasksAfterFirmwareUpdateFailure()
   vTaskResume(updatetftdisplay_task_handle);
   vTaskResume(avrprog_task_handle);
   vTaskResume(sdcardlog_task_handle);
-  vTaskResume(sdcardlog_outputs_task_handle);
+  vTaskResume(output_events_task_handle);
   vTaskResume(rs485_tx_task_handle);
   vTaskResume(service_rs485_transmit_q_task_handle);
   vTaskResume(canbus_tx_task_handle);
@@ -4039,7 +4022,7 @@ void suspendTasksDuringFirmwareUpdate()
   vTaskSuspend(updatetftdisplay_task_handle);
   vTaskSuspend(avrprog_task_handle);
   vTaskSuspend(sdcardlog_task_handle);
-  vTaskSuspend(sdcardlog_outputs_task_handle);
+  vTaskSuspend(output_events_task_handle);
   vTaskSuspend(rs485_tx_task_handle);
   vTaskSuspend(service_rs485_transmit_q_task_handle);
   vTaskSuspend(canbus_tx_task_handle);
@@ -4234,7 +4217,6 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
   tftwake_timer = xTimerCreate("TFTWAKE", pdMS_TO_TICKS(50), pdFALSE, (void *)3, &tftwakeup);
   assert(tftwake_timer);
 
-  xTaskCreate(voltageandstatussnapshot_task, "snap", 1950, nullptr, 1, &voltageandstatussnapshot_task_handle);
   // Increased tftupd from 2000 to 2450 due to strange bug on rev3 ESP32 chips
   xTaskCreate(updatetftdisplay_task, "tftupd", 2962, nullptr, 0, &updatetftdisplay_task_handle);
   xTaskCreate(avrprog_task, "avrprog", 2450, &_avrsettings, configMAX_PRIORITIES - 3, &avrprog_task_handle);
@@ -4242,8 +4224,7 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
   // High priority task
   xTaskCreate(interrupt_task, "int", 2050, nullptr, configMAX_PRIORITIES - 1, &interrupt_task_handle);
   xTaskCreate(sdcardlog_task, "sdlog", 3800, nullptr, 0, &sdcardlog_task_handle);
-  xTaskCreate(sdcardlog_outputs_task, "sdout", 3200, nullptr, 0, &sdcardlog_outputs_task_handle);
-  xTaskCreate(rule_state_change_task, "r_stat", 3000, nullptr, 0, &rule_state_change_task_handle);
+  xTaskCreate(output_events_task, "outev", 3200, nullptr, 0, &output_events_task_handle);
 
   xTaskCreate(rs485_tx, "485_TX", 3196, nullptr, 1, &rs485_tx_task_handle);
   xTaskCreate(rs485_rx, "485_RX", 2940, nullptr, 1, &rs485_rx_task_handle);
@@ -4262,7 +4243,7 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
     hal.SetOutputState(y, mysettings.rulerelaydefault[y]);
   }
   // Fire task to record state of outputs to SD Card
-  xTaskNotify(sdcardlog_outputs_task_handle, 0x00, eNotifyAction::eNoAction);
+  xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
 
   // We have just started...
   SetControllerState(ControllerState::Stabilizing);
@@ -4366,10 +4347,10 @@ esp_err_t diagnosticJSON(httpd_req_t *req, char buffer[], int bufferLenMax)
   auto tasks = diag["tasks"].to<JsonArray>();
 
   // Array of pointers to the task handles we are going to examine
-  const std::array<TaskHandle_t *, 18> task_handle_ptrs =
-      {&sdcardlog_task_handle, &sdcardlog_outputs_task_handle, &rule_state_change_task_handle,
+  const std::array<TaskHandle_t *, 16> task_handle_ptrs =
+      {&sdcardlog_task_handle, &output_events_task_handle,
        &avrprog_task_handle, &enqueue_task_handle, &transmit_task_handle, &replyqueue_task_handle,
-       &lazy_task_handle, &rule_task_handle, &voltageandstatussnapshot_task_handle, &updatetftdisplay_task_handle,
+       &lazy_task_handle, &rule_task_handle, &updatetftdisplay_task_handle,
        &periodic_task_handle, &interrupt_task_handle, &rs485_tx_task_handle,
        &rs485_rx_task_handle, &service_rs485_transmit_q_task_handle,
        &canbus_tx_task_handle, &canbus_rx_task_handle};
