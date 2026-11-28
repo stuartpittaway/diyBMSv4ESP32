@@ -1713,9 +1713,54 @@ $(function () {
     });
 
 
+    // Event log: rule/relay/error/warning/charge mode changes
+    const eventChargeModes = ['standard', 'absorb', 'floating', 'dynamic', 'stopped'];
+
+    function eventText(e) {
+        switch (e.ty) {
+            case 1: return e.n + " triggered (threshold " + e.v + ")";
+            case 2: return e.n + " cleared (hysteresis " + e.v + ")";
+            case 3: return "Relay " + (e.id + 1) + (e.a ? " on" : " off");
+            case 4: return "Error: " + e.n;
+            case 5: return "Error cleared: " + e.n;
+            case 6: return "Warning: " + e.n;
+            case 7: return "Warning cleared: " + e.n;
+            case 8: return "Charge mode " + (eventChargeModes[e.a] || e.a) + " to " + (eventChargeModes[e.id] || e.id);
+            case 9: return "Event log cleared";
+            default: return "Event " + e.ty;
+        }
+    }
+
+    function loadEvents() {
+        $.getJSON("/api/events", function (data) {
+            const body = $("#eventsTable tbody").empty();
+            $.each(data.events, function (index, e) {
+                const row = $("<tr></tr>");
+                row.append($("<td></td>").text(new Date(e.t * 1000).toLocaleString()));
+                row.append($("<td></td>").text(eventText(e)));
+                body.append(row);
+            });
+        }).fail(function () { showRequestFailed(); });
+    }
+
+    $("#clearevents").on('click', function () {
+        if (!confirm("Clear the event log?")) {
+            return;
+        }
+        $.ajax({
+            type: 'POST',
+            url: '/post/clearevents',
+            data: $.param({ clear: 1 }),
+            success: function () { loadEvents(); },
+            error: function () { showFailure(); },
+        });
+    });
+
     $("#history").on('click', function () {
         setActiveMenu(this);
         switchPage("#historyPage");
+
+        loadEvents();
 
         $.getJSON("/api/history",
             function (data) {

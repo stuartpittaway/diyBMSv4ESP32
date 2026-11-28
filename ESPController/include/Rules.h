@@ -193,7 +193,7 @@ public:
     /// @brief Clear all rules (off)
     void resetAllRules()
     {
-        for (size_t i = 0; i < MAXIMUM_RuleNumber; i++)
+        for (size_t i = 0; i <= MAXIMUM_RuleNumber; i++)
         {
             setRuleStatus((Rule)i, false);
         }
@@ -203,7 +203,7 @@ public:
     /// @return true if any rule is true
     bool anyRuleTriggered()
     {
-        for (size_t i = 0; i < MAXIMUM_RuleNumber; i++)
+        for (size_t i = 0; i <= MAXIMUM_RuleNumber; i++)
         {
             if (ruleOutcome((Rule)i))
             {

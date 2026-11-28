@@ -4,6 +4,7 @@ static constexpr const char *const TAG = "diybms-webreq";
 #include "webserver.h"
 #include "webserver_helper_funcs.h"
 #include "webserver_json_requests.h"
+#include "event_log.h"
 #include <esp_netif.h>
 #include <esp_wifi.h>
 extern "C"
@@ -192,6 +193,11 @@ esp_err_t content_handler_diagnostic(httpd_req_t *req)
 esp_err_t content_handler_history(httpd_req_t *req)
 {
   return history.GenerateJSON(req, httpbuf, BUFSIZE);
+}
+
+esp_err_t content_handler_events(httpd_req_t *req)
+{
+  return eventlog.GenerateJSON(req, httpbuf, BUFSIZE);
 }
 
 esp_err_t content_handler_storage(httpd_req_t *req)
@@ -1451,6 +1457,7 @@ esp_err_t api_handler(httpd_req_t *req)
       {"chargeconfig", content_handler_chargeconfig},
       {"tileconfig", content_handler_tileconfig},
       {"history", content_handler_history},
+      {"events", content_handler_events},
       {"diagnostic", content_handler_diagnostic},
       {"otastatus", ESP32Ota_StatusHandler},
   };

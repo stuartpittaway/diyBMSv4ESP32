@@ -82,6 +82,7 @@ extern "C"
 #include "CurrentMonitorINA229.h"
 
 #include "history.h"
+#include "event_log.h"
 
 CurrentMonitorINA229 currentmon_internal = CurrentMonitorINA229();
 extern void randomCharacters(char *value, int length);
@@ -1194,6 +1195,37 @@ static void PublishRules()
   rules = rules_working;
 }
 
+// Record errors and warnings appearing and going away in the event log.  Rule and charge mode
+// changes are recorded where they happen (Rules::setRuleStatus / setChargingMode), but the errors
+// and warnings are cleared and set again on every rules run, so compare with the previous run.
+// Only called from rules_task.
+static void RecordErrorAndWarningEvents()
+{
+  static std::array<bool, 1 + MAXIMUM_InternalErrorCode> previousError{};
+  static std::array<bool, 1 + MAXIMUM_InternalWarningCode> previousWarning{};
+
+  // Index zero is "no error"/"no warning"
+  for (uint8_t i = 1; i <= MAXIMUM_InternalErrorCode; i++)
+  {
+    const bool now = rules_working.ErrorCodes.at(i) != InternalErrorCode::NoError;
+    if (now != previousError[i])
+    {
+      previousError[i] = now;
+      eventlog.Add(now ? EventType::ErrorSet : EventType::ErrorCleared, i);
+    }
+  }
+
+  for (uint8_t i = 1; i <= MAXIMUM_InternalWarningCode; i++)
+  {
+    const bool now = rules_working.WarningCodes.at(i) != InternalWarningCode::NoWarning;
+    if (now != previousWarning[i])
+    {
+      previousWarning[i] = now;
+      eventlog.Add(now ? EventType::WarningSet : EventType::WarningCleared, i);
+    }
+  }
+}
+
 void ProcessRules()
 {
   // Apply any state changes requested by other tasks (e.g. web server) to the working copy
@@ -1222,7 +1254,9 @@ void ProcessRules()
   rules_working.ClearWarnings();
   rules_working.ClearErrors();
 
-  rules_working.setRuleStatus(Rule::BMSError, false);
+  // BMSError is decided during this run and applied once, so it only changes (and is only
+  // recorded in the event log) when its value really changes
+  bool bmsError = false;
 
   auto totalConfiguredModules = TotalNumberOfCells();
   if (totalConfiguredModules > maximum_controller_cell_modules)
@@ -1241,7 +1275,7 @@ void ProcessRules()
   if (receiveProc.HasCommsTimedOut())
   {
     rules_working.SetError(InternalErrorCode::CommunicationsError);
-    rules_working.setRuleStatus(Rule::BMSError, true);
+    bmsError = true;
 
     // A module may have been swapped, forget the cached settings so they are read again
     for (uint8_t i = 0; i < maximum_controller_cell_modules; i++)
@@ -1263,7 +1297,7 @@ void ProcessRules()
     if (secondsSinceLastMessage > 45)
     {
       rules_working.SetError(InternalErrorCode::CommunicationsError);
-      rules_working.setRuleStatus(Rule::BMSError, true);
+      bmsError = true;
     }
   }
 
@@ -1336,8 +1370,10 @@ void ProcessRules()
   if (_controller_state == ControllerState::Running && rules_working.zeroVoltageModuleCount > 0)
   {
     rules_working.SetError(InternalErrorCode::ZeroVoltModule);
-    rules_working.setRuleStatus(Rule::BMSError, true);
+    bmsError = true;
   }
+
+  rules_working.setRuleStatus(Rule::BMSError, bmsError);
 
   rules_working.RunRules(
       mysettings.rulevalue,
@@ -1370,6 +1406,8 @@ void ProcessRules()
   // Do this before the controller can move into "Running" state, so the inverter
   // tasks never see Running with a stale snapshot.
   PublishRules();
+
+  RecordErrorAndWarningEvents();
 
   if (_controller_state == ControllerState::Stabilizing)
   {
@@ -1471,6 +1509,8 @@ void pulse_relay_off(const TimerHandle_t)
 
         // Record the previous state of the relay, to use on the next loop to prevent chatter
         previousRelayState[n] = relay[n];
+
+        eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0);
 
         if (mysettings.relaytype[n] == RELAY_PULSE)
         {

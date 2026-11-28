@@ -2,6 +2,9 @@
 static constexpr const char *const TAG = "diybms-rules";
 
 #include "Rules.h"
+#include "event_log.h"
+
+extern diybms_eeprom_settings mysettings;
 
 // Its critical these are in the same order as "enum Rule", and occupy the same index position
 const std::array<const char *, 1 + MAXIMUM_RuleNumber> Rules::RuleTextDescription = {
@@ -710,6 +713,11 @@ void Rules::setRuleStatus(Rule r, bool value)
     {
         rule_outcome.at(r) = value;
         ESP_LOGI(TAG, "Rule %s state=%u", RuleTextDescription.at(r), (uint8_t)value);
+
+        // Every change is recorded here, rules can trigger and clear within seconds.
+        // Triggered: the trigger value.  Cleared: the hysteresis value it had to get back past
+        eventlog.Add(value ? EventType::RuleTriggered : EventType::RuleCleared, (uint8_t)r, 0,
+                     value ? mysettings.rulevalue[r] : mysettings.rulehysteresis[r]);
     }
 }
 
@@ -718,5 +726,6 @@ void Rules::setChargingMode(ChargingMode newMode)
     if (chargemode == newMode)
         return;
     ESP_LOGI(TAG, "Charging mode changed %u", newMode);
+    eventlog.Add(EventType::ChargeModeChanged, (uint8_t)newMode, (uint8_t)chargemode);
     chargemode = newMode;
 }

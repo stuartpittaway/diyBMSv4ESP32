@@ -7,6 +7,7 @@ static constexpr const char *const TAG = "diybms-webpost";
 #include <esp_netif.h>
 #include "esp32_ota.h"
 #include "esp_core_dump.h"
+#include "event_log.h"
 
 esp_err_t post_savebankconfig_json_handler(httpd_req_t *req, bool urlEncoded)
 {
@@ -426,6 +427,13 @@ esp_err_t post_resetcounters_json_handler(httpd_req_t *req, bool)
     }
 
     return SendFailure(req);
+}
+
+// Clear the event log (a "log cleared" entry is added)
+esp_err_t post_clearevents_json_handler(httpd_req_t *req, bool)
+{
+    eventlog.Clear();
+    return SendSuccess(req);
 }
 
 // Erase the saved core dump (crash report) from flash
@@ -1297,6 +1305,7 @@ esp_err_t save_data_handler(httpd_req_t *req)
             {"savestorage", post_savestorage_json_handler},
             {"resetcounters", post_resetcounters_json_handler},
             {"erasecoredump", post_erasecoredump_json_handler},
+            {"clearevents", post_clearevents_json_handler},
             {"sdmount", post_sdmount_json_handler},
             {"sdunmount", post_sdunmount_json_handler},
             {"enableavrprog", post_enableavrprog_json_handler},
