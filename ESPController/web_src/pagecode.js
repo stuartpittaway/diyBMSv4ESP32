@@ -1228,7 +1228,10 @@ function updateChart(jsondata) {
                         itemStyle: { borderWidth: 1 },
                         tooltip: {
                             formatter: function (p) {
-                                return p.name + '<br/>Min: ' + p.data.value[0].toFixed(3) + 'V<br/>Max: ' + p.data.value[1].toFixed(3) + 'V';
+                                // ECharts puts the category index in front of the [open, close, lowest, highest] values
+                                // of a candlestick item, so read from the end of the array
+                                const val = p.data.value;
+                                return p.name + '<br/>Min: ' + val[val.length - 4].toFixed(3) + 'V<br/>Max: ' + val[val.length - 3].toFixed(3) + 'V';
                             }
                         }
                     }, {
@@ -1242,7 +1245,9 @@ function updateChart(jsondata) {
                         markLine: { silent: true, symbol: 'none', data: [] },
                         tooltip: {
                             formatter: function (p) {
-                                return p.name + '<br/>' + p.data.value[0].toFixed(3) + 'V';
+                                // Index comes first, see the Range tooltip above
+                                const val = p.data.value;
+                                return p.name + '<br/>' + val[val.length - 4].toFixed(3) + 'V';
                             }
                         }
                     }, {
