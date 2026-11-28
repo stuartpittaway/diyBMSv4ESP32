@@ -76,6 +76,7 @@ extern "C"
 #include "pylonforce_canbus.h"
 #include "pylon_rs485.h"
 #include "string_utils.h"
+#include "fake_cell_data.h"
 
 #include <SPI.h>
 #include "CurrentMonitorINA229.h"
@@ -1144,7 +1145,12 @@ void onPacketReceived()
         }
 
         transmitBuffer.crc = CRC16::CalculateArray((uint8_t *)&transmitBuffer, sizeof(PacketStruct) - 2);
+#ifdef FAKE_CELL_DATA
+        // Test builds: answer from the simulated module string instead of the serial port
+        FakeSerial_Transmit(&transmitBuffer);
+#else
         myPacketSerial.sendBuffer((byte *)&transmitBuffer);
+#endif
 
         // Output the packet we just transmitted to debug console
         // #if defined(PACKET_LOGGING_SEND)
@@ -2759,6 +2765,76 @@ void ProcessDIYBMSCurrentMonitorInternal()
   ESP_LOGD(TAG, "Date = %u", cm.modbus.firmwaredatetime);
 */
 }
+#ifdef FAKE_CELL_DATA
+// Demo mode: simulate the current monitor, as no shunt is attached.
+// State of charge swings +/-10% around 65% over two hours, the current is the rate of
+// change of that (positive = charging, negative = discharging) with a little ripple.
+static void ProcessFakeCurrentMonitor()
+{
+  // Static, only ever called from the rs485_tx task
+  static currentmonitoring_struct cm;
+  static int64_t lastMicros = 0;
+  static double milliampHourIn = 0;
+  static double milliampHourOut = 0;
+
+  constexpr float swingPercent = 10.0F;
+  constexpr float periodSeconds = 7200.0F;
+  const float omega = 2.0F * (float)M_PI / periodSeconds;
+
+  const int64_t nowMicros = esp_timer_get_time();
+  const float seconds = (float)nowMicros / 1000000.0F;
+  const float capacityAh = mysettings.nominalbatcap > 0 ? (float)mysettings.nominalbatcap : 100.0F;
+
+  const float soc = 65.0F + swingPercent * sinf(omega * seconds);
+  const float current = (capacityAh / 100.0F) * swingPercent * omega * cosf(omega * seconds) * 3600.0F + 0.5F * sinf(seconds * 0.7F);
+
+  // Pack voltage is the sum of the simulated cells in one bank
+  uint32_t packMillivolts = 0;
+  for (uint8_t i = 0; i < mysettings.totalNumberOfSeriesModules && i < maximum_controller_cell_modules; i++)
+  {
+    packMillivolts += cmi[i].voltagemV;
+  }
+  const float voltage = (float)packMillivolts / 1000.0F;
+
+  if (lastMicros != 0)
+  {
+    const double hours = (double)(nowMicros - lastMicros) / 3600000000.0;
+    if (current >= 0)
+      milliampHourIn += (double)current * 1000.0 * hours;
+    else
+      milliampHourOut += (double)(-current) * 1000.0 * hours;
+  }
+  lastMicros = nowMicros;
+
+  cm.timestamp = nowMicros;
+  cm.validReadings = true;
+  cm.modbus.voltage = voltage;
+  cm.modbus.current = current;
+  cm.modbus.power = voltage * fabsf(current);
+  cm.modbus.milliamphour_in = (uint32_t)milliampHourIn;
+  cm.modbus.milliamphour_out = (uint32_t)milliampHourOut;
+  cm.modbus.daily_milliamphour_in = (uint32_t)milliampHourIn;
+  cm.modbus.daily_milliamphour_out = (uint32_t)milliampHourOut;
+  cm.modbus.temperature = 25;
+  cm.modbus.flags = 0;
+  cm.modbus.batterycapacityamphour = (uint16_t)capacityAh;
+  cm.modbus.shuntmaxcurrent = 200;
+  cm.modbus.shuntmillivolt = 50;
+  cm.modbus.modelnumber = 0x229;
+  cm.modbus.firmwareversion = GIT_VERSION_SHORT;
+  cm.modbus.firmwaredatetime = COMMIT_DATE_TIME_UTC_EPOCH;
+  cm.modbus.watchdogcounter++;
+  cm.chargeefficiency = 0.99F;
+  cm.stateofcharge = soc;
+  cm.TempCompEnabled = false;
+  cm.ADCRange4096mV = true;
+
+  PublishCurrentMonitor(cm);
+
+  TimeToSoCCalculation();
+}
+#endif
+
 /// ESP32 CAN bus status strings, used for periodic status reporting
 static const char *ESP32_TWAI_STATUS_STRINGS[] = {
     "STOPPED",               // CAN_STATE_STOPPED
@@ -2775,6 +2851,13 @@ void _send_canbus_message(const uint32_t identifier, const uint8_t *buffer, cons
   message.data_length_code = length;
 
   memcpy(&message.data, buffer, length);
+
+#ifdef FAKE_CELL_DATA
+  // Demo mode: no frame is sent, just block for a little while like the real driver does
+  vTaskDelay(pdMS_TO_TICKS(FakeCanbus_TxDelayMs()));
+  canbus_messages_sent++;
+  return;
+#endif
 
   // If there is a bus error, we attempt to recover it later, transmitted messages are lost, but this
   // isn't a problem, as they are repeated every few seconds.
@@ -2928,7 +3011,14 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
 
     // Wait for message to be received, up to 20 seconds
     twai_message_t message;
+#ifdef FAKE_CELL_DATA
+    // Demo mode: emulate the inverter sending us a message every so often
+    vTaskDelay(pdMS_TO_TICKS(FAKE_CAN_RX_INTERVAL_MS));
+    FakeCanbus_NextReceived(&message);
+    esp_err_t res = ESP_OK;
+#else
     esp_err_t res = twai_receive(&message, pdMS_TO_TICKS(20000));
+#endif
     if (res == ESP_OK)
     {
       canbus_messages_received++;
@@ -3180,7 +3270,10 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
         ESP_LOGE(TAG, "Short packet %i bytes", len);
 
         // Indicate that the current monitor values are now invalid/unknown
+        // (not in demo mode, nothing is attached and the simulated readings stay valid)
+#ifndef FAKE_CELL_DATA
         currentMonitor.validReadings = false;
+#endif
       }
 
       // Notify sending queue, to continue
@@ -3202,6 +3295,11 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
 
     if (mysettings.currentMonitoringEnabled == true)
     {
+#ifdef FAKE_CELL_DATA
+      // Demo mode: simulated readings for whichever current monitor type is selected
+      ProcessFakeCurrentMonitor();
+      continue;
+#endif
 
       if (mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL)
       {
@@ -4082,6 +4180,10 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
 
   reply_q_handle = xQueueCreate(4, sizeof(PacketStruct));
   assert(reply_q_handle);
+
+#ifdef FAKE_CELL_DATA
+  FakeSerial_Start();
+#endif
 
   led_off_timer = xTimerCreate("LEDOFF", pdMS_TO_TICKS(100), pdFALSE, (void *)1, &ledoff);
   assert(led_off_timer);
