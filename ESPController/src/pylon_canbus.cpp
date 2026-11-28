@@ -74,6 +74,8 @@ void pylon_message_351()
     data.battery_discharge_current_limit = mysettings.dischargecurrent;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x351, (uint8_t *)&data, sizeof(data351));
 }
 // 0x355 – 1A 00 64 00 – State of Health (SOH) / State of Charge (SOC)
@@ -100,6 +102,8 @@ void pylon_message_355()
     //  2 SOH value un16 1 %
     data.stateofhealthvalue = (uint16_t)(trunc(mysettings.soh_percent));
 
+    // Release the shared data lock before transmitting, CAN can block
+    data_lock.unlock();
     send_canbus_message(0x355, (uint8_t *)&data, sizeof(data355));
   }
 }
@@ -203,6 +207,8 @@ void pylon_message_359()
   data.byte5 = 0x50; // P
   data.byte6 = 0x4e; // N
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x359, (uint8_t *)&data, sizeof(data359));
 }
 
@@ -235,6 +241,8 @@ void pylon_message_35c()
     data.byte0 = data.byte0 | B01000000;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x35c, (uint8_t *)&data, sizeof(data35c));
 }
 
@@ -285,5 +293,7 @@ void pylon_message_356()
     data.temperature = 0;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x356, (uint8_t *)&data, sizeof(data356));
 }

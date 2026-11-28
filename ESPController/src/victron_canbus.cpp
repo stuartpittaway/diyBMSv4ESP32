@@ -68,39 +68,48 @@ void SetBankAndModuleText(char *buffer, uint8_t cellid)
 
 void victron_message_374_375_376_377()
 {
-  // Hold the rules/current monitor data steady whilst building this message
-  SharedDataLock data_lock;
   struct candata
   {
     std::array<char,8> text;
   };
 
+  // Take a copy of the module addresses whilst holding the lock, then release it
+  // before transmitting, as each CAN send can block waiting for the bus.
+  uint8_t address_lowest_cell, address_highest_cell, address_lowest_temp, address_highest_temp;
+  {
+    SharedDataLock data_lock;
+    address_lowest_cell = rules.address_LowestCellVoltage;
+    address_highest_cell = rules.address_HighestCellVoltage;
+    address_lowest_temp = rules.address_lowestExternalTemp;
+    address_highest_temp = rules.address_highestExternalTemp;
+  }
+
   candata data;
 
-  if (rules.address_LowestCellVoltage < maximum_controller_cell_modules)
+  if (address_lowest_cell < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text.data(), rules.address_LowestCellVoltage);
+    SetBankAndModuleText(data.text.data(), address_lowest_cell);
     // Min. cell voltage id string [1]
     send_canbus_message(0x374, (uint8_t *)&data, sizeof(candata));
   }
 
-  if (rules.address_HighestCellVoltage < maximum_controller_cell_modules)
+  if (address_highest_cell < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text.data(), rules.address_HighestCellVoltage);
+    SetBankAndModuleText(data.text.data(), address_highest_cell);
     // Max. cell voltage id string [1]
     send_canbus_message(0x375, (uint8_t *)&data, sizeof(candata));
   }
 
-  if (rules.address_lowestExternalTemp < maximum_controller_cell_modules)
+  if (address_lowest_temp < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text.data(), rules.address_lowestExternalTemp);
+    SetBankAndModuleText(data.text.data(), address_lowest_temp);
     // Min. cell voltage id string [1]
     send_canbus_message(0x376, (uint8_t *)&data, sizeof(candata));
   }
 
-  if (rules.address_highestExternalTemp < maximum_controller_cell_modules)
+  if (address_highest_temp < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text.data(), rules.address_highestExternalTemp);
+    SetBankAndModuleText(data.text.data(), address_highest_temp);
     // Min. cell voltage id string [1]
     send_canbus_message(0x377, (uint8_t *)&data, sizeof(candata));
   }
@@ -179,6 +188,8 @@ void victron_message_351()
     data.maxdischargecurrent = mysettings.dischargecurrent;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x351, (uint8_t *)&data, sizeof(data351));
 
   // Zero charge current is normal (charge prevented/balancing), so only log on transition
@@ -212,6 +223,8 @@ void victron_message_355()
     // 2 SOH value un16 1 %
     data.stateofhealthvalue = (uint16_t)(trunc(mysettings.soh_percent));
 
+    // Release the shared data lock before transmitting, CAN can block
+    data_lock.unlock();
     send_canbus_message(0x355, (uint8_t *)&data, sizeof(data355));
   }
 }
@@ -259,6 +272,8 @@ void victron_message_356()
     data.temperature = 0;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x356, (uint8_t *)&data, sizeof(data356));
 }
 
@@ -389,6 +404,8 @@ void victron_message_35a()
   // Log out the buffer for debugging
   ESP_LOG_BUFFER_HEX_LEVEL(TAG, &data, sizeof(data35a), ESP_LOG_DEBUG);
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x35a, (uint8_t *)&data, sizeof(data35a));
 }
 
@@ -411,6 +428,8 @@ void victron_message_372()
   // data.numberofmodulesblockingdischarge = 0;
   // data.numberofmodulesoffline = rules.invalidModuleCount;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x372, (uint8_t *)&data, sizeof(data372));
 }
 
@@ -434,5 +453,7 @@ void victron_message_373()
   data.maxcellvoltage = rules.highestCellVoltage;
   data.mincellvoltage = rules.lowestCellVoltage;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x373, (uint8_t *)&data, sizeof(data373));
 }

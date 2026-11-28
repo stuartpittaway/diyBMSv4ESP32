@@ -86,9 +86,9 @@ void pylonforce_message_7330_7340()
   char buffer[16+1];
   memset( buffer, 0, sizeof(buffer) );
   strncpy(buffer,hostname.c_str(),sizeof(buffer));
-  send_ext_canbus_message(0x7330+mysettings.canbus_equipment_addr, (uint8_t *)&hostname, 8);
+  send_ext_canbus_message(0x7330+mysettings.canbus_equipment_addr, (uint8_t *)&buffer[0], 8);
   vTaskDelay(pdMS_TO_TICKS(60));
-  send_ext_canbus_message(0x7340+mysettings.canbus_equipment_addr, (uint8_t *)&hostname[8], 8);
+  send_ext_canbus_message(0x7340+mysettings.canbus_equipment_addr, (uint8_t *)&buffer[8], 8);
 }
 
 
@@ -148,6 +148,8 @@ void pylonforce_message_4210()
     data.stateofhealthvalue = 100;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4210+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4210));
 }
 
@@ -195,6 +197,8 @@ void pylonforce_message_4220()
     ESP_LOGV(TAG, "Discharging not allowed in message 4220");
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4220+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4220));
 }
 
@@ -220,6 +224,8 @@ void pylonforce_message_4230()
   data.max_battery_cell_number = rules.address_HighestCellVoltage;
   data.min_battery_cell_number = rules.address_LowestCellVoltage;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4230+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4230));
 }
 
@@ -254,6 +260,8 @@ void pylonforce_message_4240()
     data.min_battery_cell_number = 2;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4240+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4240));
 }
 
@@ -406,6 +414,8 @@ void pylonforce_message_4250()
 //  data.alarm_cht = 1;
 //  data.protect_cht = 1;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4250+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4250));
 }
 
@@ -431,6 +441,8 @@ void pylonforce_message_4260()
   data.max_battery_module_number = rules.address_highestBankVoltage;
   data.min_battery_module_number = rules.address_lowestBankVoltage;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4260+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4260));
 }
 
@@ -466,6 +478,8 @@ void pylonforce_message_4270()
     data.min_battery_module_number = 0;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4270+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4270));
 }
 
@@ -501,6 +515,8 @@ void pylonforce_message_4280()
     data.discharge_forbidden_mark = 0xAA;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_ext_canbus_message(0x4280+mysettings.canbus_equipment_addr, (uint8_t *)&data, sizeof(data4280));
 }
 

@@ -17,6 +17,8 @@
 //
 // Keep the lock held only briefly. Never wait on another mutex while holding it,
 // except for the existing order: RS485 or VSPI mutex first, then this lock.
+// Never hold it across anything that waits on a bus or external device (CAN, RS485,
+// SPI, UART): copy what you need into a local, call unlock(), then transmit.
 extern SemaphoreHandle_t shared_data_mutex;
 
 class SharedDataLock
@@ -27,17 +29,27 @@ public:
         if (shared_data_mutex != nullptr)
         {
             xSemaphoreTake(shared_data_mutex, portMAX_DELAY);
+            held = true;
+        }
+    }
+    // Release early (safe to call more than once, the destructor then does nothing)
+    void unlock()
+    {
+        if (held)
+        {
+            held = false;
+            xSemaphoreGive(shared_data_mutex);
         }
     }
     ~SharedDataLock()
     {
-        if (shared_data_mutex != nullptr)
-        {
-            xSemaphoreGive(shared_data_mutex);
-        }
+        unlock();
     }
     SharedDataLock(const SharedDataLock &) = delete;
     SharedDataLock &operator=(const SharedDataLock &) = delete;
+
+private:
+    bool held = false;
 };
 
 #endif
