@@ -317,7 +317,7 @@
       <p><button id="diagbutton" title="Show diagnostic information">Diagnostics</button></p>
     </div>
 
-    <div class="region" id="diagnostics">
+    <div class="region wide" id="diagnostics">
       <h2 id="ap13">Diagnostics</h2>
       <p id="sdk">
         SDK Version:
@@ -335,23 +335,20 @@
         Heap size:
         <span id="HeapSize"></span>
       </p>
-      <p id="coredump">
+      <p id="coredump" style="display:none">
         Core dump task:
         <span id="coredumptask"></span>
-        <a href="/coredump" target="_blank">Download</a>
+        <button type="button" id="coredumpdownload" title="Download the core dump to decode it">Download</button>
+        <button type="button" id="coredumperase" title="Erase the core dump from the controller">Erase</button>
       </p>
 
-      <p>
       <pre id="backtrace"></pre>
-      </p>
       <p id="runt">
         Running tasks:
         <span id="NumberRunningTasks"></span>
       </p>
 
-      <p>
-      <table style="width: 100%;" id="tasks"></table>
-      </p>
+      <table id="tasks"></table>
     </div>
 
   </div>

@@ -1749,6 +1749,30 @@ $(function () {
     });
 
 
+    // Core dump: download it without erasing, and a separate erase
+    $("#coredumpdownload").on('click', function () {
+        window.open('/coredump', '_blank');
+    });
+
+    $("#coredumperase").on('click', function () {
+        if (!confirm("Erase the core dump from the controller?")) {
+            return;
+        }
+        $.ajax({
+            type: 'POST',
+            url: '/post/erasecoredump',
+            data: $.param({ erase: 1 }),
+            success: function (data) {
+                showSuccess();
+                $("#coredump").hide();
+                $("#backtrace").empty();
+            },
+            error: function (data) {
+                showFailure();
+            },
+        });
+    });
+
     $("#diagbutton").on('click', function () {
         $.getJSON("/api/diagnostic",
             function (data) {
@@ -1767,8 +1791,13 @@ $(function () {
                     $("#tasks").append("<tr><td>" + index + "</td><td>" + value.name + "</td><td>" + value.hwm + "</td></tr>");
                 });
 
+                // Reset first, so an erased core dump disappears
+                $("#coredump").hide();
+                $("#backtrace").empty();
+
                 if (data.diagnostic.coredump) {
                     let cd = data.diagnostic.coredump;
+                    $("#coredump").show();
                     $("#coredumptask").html(cd.exc_task + ", cause:0x" + cd.exc_cause);
                     $("#backtrace").empty();
                     var text = "Guru Meditation Error:" + cd.exc_task + "\n";

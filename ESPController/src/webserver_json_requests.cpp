@@ -349,8 +349,7 @@ esp_err_t content_handler_coredumpdownloadfile(httpd_req_t *req)
         ESP_ERROR_CHECK_WITHOUT_ABORT(httpd_resp_send_chunk(req, httpbuf, 256));
       }
 
-      // After download, erase the core dump from flash
-      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_core_dump_image_erase());
+      // The core dump is left in flash, it is erased separately (POST /post/erasecoredump)
 
       // Indicate last chunk (zero byte length)
       return httpd_resp_send_chunk(req, httpbuf, 0);

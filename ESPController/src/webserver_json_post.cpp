@@ -6,6 +6,7 @@ static constexpr const char *const TAG = "diybms-webpost";
 #include "webserver_helper_funcs.h"
 #include <esp_netif.h>
 #include "esp32_ota.h"
+#include "esp_core_dump.h"
 
 esp_err_t post_savebankconfig_json_handler(httpd_req_t *req, bool urlEncoded)
 {
@@ -425,6 +426,23 @@ esp_err_t post_resetcounters_json_handler(httpd_req_t *req, bool)
     }
 
     return SendFailure(req);
+}
+
+// Erase the saved core dump (crash report) from flash
+esp_err_t post_erasecoredump_json_handler(httpd_req_t *req, bool)
+{
+    // Nothing saved is not an error, the end result is the same
+    if (esp_core_dump_image_check() == ESP_OK)
+    {
+        esp_err_t result = esp_core_dump_image_erase();
+        if (result != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Core dump erase failed [%x]", result);
+            return SendFailure(req);
+        }
+    }
+
+    return SendSuccess(req);
 }
 
 esp_err_t post_sdmount_json_handler(httpd_req_t *req, bool)
@@ -1278,6 +1296,7 @@ esp_err_t save_data_handler(httpd_req_t *req)
             {"savedisplaysetting", post_savedisplaysetting_json_handler},
             {"savestorage", post_savestorage_json_handler},
             {"resetcounters", post_resetcounters_json_handler},
+            {"erasecoredump", post_erasecoredump_json_handler},
             {"sdmount", post_sdmount_json_handler},
             {"sdunmount", post_sdunmount_json_handler},
             {"enableavrprog", post_enableavrprog_json_handler},
