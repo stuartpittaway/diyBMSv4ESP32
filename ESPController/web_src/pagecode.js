@@ -95,6 +95,7 @@ function rebuildCharts() {
             window[name] = null;
         }
     });
+    disposeBankCharts();
     if (lastMonitorData != null) {
         try {
             updateChart(lastMonitorData);
@@ -174,20 +175,32 @@ let graphCellCount = 0;
 
 // Home page graph style: 'bar', 'candle' or '3d'. Always starts as 'bar', not saved.
 let graphMode = 'bar';
+// Show one chart per bank (with bar or candle style) instead of one chart of every cell. Not saved.
+let graphBanks = false;
+// The per bank charts, and the number of cells in each
+let gBanks = [];
+let graphBankCellCount = 0;
+
+// Dispose of the per bank charts and empty the container they live in
+function disposeBankCharts() {
+    gBanks.forEach(function (c) { c.dispose(); });
+    gBanks = [];
+    $("#graphBanks").empty();
+}
 // Last /api/monitor2 response, so changing graph style can redraw straight away
 let lastMonitorData = null;
 
 // Show the graph element for the current graphMode and highlight its option link
 function applyGraphMode() {
+    // The 3D view already shows the banks, so the per bank view only applies to bar and candle
+    const banksOn = graphBanks && graphMode !== '3d';
     $("#graphOptions a").removeClass("active");
     $("#view" + graphMode).addClass("active");
-    if (graphMode === '3d') {
-        $("#graph1").hide();
-        $("#graph2").show();
-    } else {
-        $("#graph1").show();
-        $("#graph2").hide();
-    }
+    $("#viewbanks").toggleClass("active", banksOn);
+    // The per bank charts are shown by CSS when this class is set
+    $(".graphs").toggleClass("banks", banksOn);
+    $("#graph1").toggle(graphMode !== '3d' && !banksOn);
+    $("#graph2").toggle(graphMode === '3d');
     $(window).trigger('resize');
 }
 
@@ -200,10 +213,11 @@ function showFriendlyName() {
     document.title = name ? name + " - DIY BMS CONTROLLER v4" : "DIY BMS CONTROLLER v4";
 }
 
-function graphLabelsVisible() {
+// count is the number of cells in the chart, it defaults to the chart of every cell
+function graphLabelsVisible(count) {
     if (GRAPH_LABELS === 1) { return true; }
     if (GRAPH_LABELS === 2) { return false; }
-    return graphCellCount <= 24;
+    return (count === undefined ? graphCellCount : count) <= 24;
 }
 
 var timer_postTileVisibiltity = null;
@@ -818,6 +832,220 @@ function secondsToHms(seconds) {
     return dDisplay + hDisplay + mDisplay + sDisplay;
 }
 
+// Build the ECharts option for a chart with the cell voltages above and the temperatures below.
+// Used for the single chart of every cell and for each chart of the per bank view.
+//   markLineData: lines drawn across the voltage bars
+//   cellCount:    number of cells in this chart, bar labels are hidden when there are too many
+//   compact:      smaller layout for the per bank charts: pixel sized grids, small fonts and markers,
+//                 and no labels on the min/max/bypass markers (the tooltip has those values)
+function buildCellChartOption(markLineData, cellCount, compact) {
+    const option = {
+        tooltip: {
+            show: true, axisPointer: {
+                type: 'cross', label: {
+                    backgroundColor: themeToken('chart-tooltip')
+                }
+            }
+        },
+        legend: {
+            show: false
+        },
+        xAxis: [{
+            gridIndex: 0, type: 'category', axisLine: {
+                lineStyle: {
+                    color: themeToken('chart-axis')
+                }
+            }
+        }, {
+            gridIndex: 1, type: 'category', axisLine: {
+                lineStyle: { color: themeToken('chart-axis') }
+            }
+        }],
+        yAxis: [{
+            id: 0, gridIndex: 0, name: 'Volts', type: 'value', min: 2.5, max: 4.5, interval: 0.25, position: 'left',
+            axisLine: {
+                lineStyle: {
+                    color: themeToken('chart-axis')
+                }
+            },
+            axisLabel: {
+                formatter: function (value, index) {
+                    return value.toFixed(2);
+                }
+            }
+        },
+        {
+            id: 1,
+            gridIndex: 0, name: 'Bypass', type: 'value', min: 0,
+            max: 100, interval: 10, position: 'right',
+            axisLabel: { formatter: '{value}%' },
+            splitLine: { show: false },
+            axisLine: { lineStyle: { type: 'dotted', color: themeToken('chart-axis') } },
+            axisTick: { show: false }
+        },
+        {
+            id: 2,
+            gridIndex: 1,
+            name: 'Temperature',
+            type: 'value',
+            interval: 10,
+            position: 'left',
+            axisLine: {
+                lineStyle: { color: themeToken('chart-axis') }
+            },
+            axisLabel: { formatter: '{value}°C' }
+        }],
+        series: [
+            {
+                xAxisIndex: 0,
+                name: 'Voltage',
+                yAxisIndex: 0,
+                type: 'bar',
+                data: [],
+                markLine: {
+                    silent: true, symbol: 'none', data: markLineData
+                },
+                itemStyle: { color: themeToken('chart-bar'), borderRadius: [8, 8, 0, 0] },
+                label: {
+                    show: true, position: 'insideBottom', distance: 10, align: 'left', verticalAlign: 'middle', rotate: 90, formatter: '{c}V', fontSize: 24, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
+                }
+            }, {
+                // Candle view: body spans the cell's min to max voltage
+                xAxisIndex: 0,
+                name: 'Range',
+                yAxisIndex: 0,
+                type: 'candlestick',
+                data: [],
+                barMaxWidth: 40,
+                itemStyle: { borderWidth: 1 },
+                tooltip: {
+                    formatter: function (p) {
+                        // ECharts puts the category index in front of the [open, close, lowest, highest] values
+                        // of a candlestick item, so read from the end of the array
+                        const val = p.data.value;
+                        return p.name + '<br/>Min: ' + val[val.length - 4].toFixed(3) + 'V<br/>Max: ' + val[val.length - 3].toFixed(3) + 'V';
+                    }
+                }
+            }, {
+                // Candle view: zero height candle, drawn as a horizontal line at the current voltage
+                xAxisIndex: 0,
+                name: 'Current',
+                yAxisIndex: 0,
+                type: 'candlestick',
+                data: [],
+                barMaxWidth: 40,
+                markLine: { silent: true, symbol: 'none', data: [] },
+                tooltip: {
+                    formatter: function (p) {
+                        // Index comes first, see the Range tooltip above
+                        const val = p.data.value;
+                        return p.name + '<br/>' + val[val.length - 4].toFixed(3) + 'V';
+                    }
+                }
+            }, {
+                xAxisIndex: 0,
+                name: 'Min V',
+                yAxisIndex: 0,
+                type: 'line',
+                data: [],
+                label: {
+                    show: true, position: 'bottom', distance: 5, formatter: '{c}V', fontSize: 14, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
+                },
+                symbolSize: 16,
+                symbol: ['circle'],
+                itemStyle: { color: themeToken('chart-minmax') },
+                // Only show the symbols, not the line between them
+                lineStyle: { color: 'transparent' }
+            }, {
+                xAxisIndex: 0,
+                name: 'Max V',
+                yAxisIndex: 0,
+                type: 'line',
+                data: [],
+                label: {
+                    show: true, position: 'top', distance: 5, formatter: '{c}V', fontSize: 14, color: themeToken('chart-minmax'), fontFamily: themeToken('font-mono')
+                },
+                symbolSize: 16,
+                symbol: ['arrow'],
+                itemStyle: { color: themeToken('chart-minmax') },
+                lineStyle: { color: 'transparent' }
+            }, {
+                xAxisIndex: 0,
+                name: 'Bypass',
+                yAxisIndex: 1,
+                type: 'line',
+                data: [],
+                label: {
+                    show: true, position: 'right', distance: 5, formatter: '{c}%', fontSize: 14, color: themeToken('chart-pwm'), fontFamily: themeToken('font-mono')
+                },
+                symbolSize: 16,
+                symbol: ['square'],
+                itemStyle: { color: themeToken('chart-pwm') },
+                lineStyle: { color: 'transparent' }
+            }, {
+                xAxisIndex: 1,
+                yAxisIndex: 2,
+                name: 'BypassTemperature',
+                type: 'bar',
+                data: [],
+                itemStyle: { color: themeToken('chart-bar'), borderRadius: [8, 8, 0, 0] },
+                label: {
+                    show: true, position: 'insideBottom', distance: 8,
+                    align: 'left', verticalAlign: 'middle',
+                    rotate: 90, formatter: '{c}°C', fontSize: 20, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
+                }
+            }, {
+                xAxisIndex: 1,
+                yAxisIndex: 2,
+                name: 'CellTemperature',
+                type: 'bar',
+                data: [],
+                itemStyle: { color: themeToken('chart-bar'), borderRadius: [8, 8, 0, 0] },
+                label: {
+                    show: true, position: 'insideBottom', distance: 8,
+                    align: 'left', verticalAlign: 'middle', rotate: 90,
+                    formatter: '{c}°C', fontSize: 20, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
+                }
+            }
+        ],
+        grid: [
+            {
+                containLabel: false, left: '4%', right: '4%', bottom: '30%'
+
+            }, {
+                containLabel: false, left: '4%', right: '4%', top: '76%'
+            }]
+    };
+
+    const showLabels = graphLabelsVisible(cellCount);
+    for (const element of option.series) {
+        if (element.label) { element.label.show = showLabels; }
+    }
+
+    if (compact) {
+        // Pixel sizes, the per bank charts have a fixed height: voltages on top, temperatures below
+        option.grid = [
+            { containLabel: false, left: 46, right: 50, top: 24, bottom: 140 },
+            { containLabel: false, left: 46, right: 50, top: 232, bottom: 26 }];
+        // The temperature axis labels already show the unit, the name clips the first cell label
+        option.yAxis[2].name = '';
+        for (const element of option.series) {
+            if (element.symbolSize) { element.symbolSize = 9; }
+            if (element.label) {
+                if (element.label.rotate === 90) {
+                    // Values inside the voltage and temperature bars
+                    element.label.fontSize = 12;
+                    element.label.distance = 6;
+                } else {
+                    element.label.show = false;
+                }
+            }
+        }
+    }
+
+    return option;
+}
+
 function updateChart(jsondata) {
         
       let labels = [];
@@ -1148,194 +1376,9 @@ function updateChart(jsondata) {
             // based on prepared DOM, initialize echarts instance
             window.g1 = echarts.init(document.getElementById('graph1'))
 
-            // specify chart configuration item and data
-            let option = {
-                tooltip: {
-                    show: true, axisPointer: {
-                        type: 'cross', label: {
-                            backgroundColor: themeToken('chart-tooltip')
-                        }
-                    }
-                },
-                legend: {
-                    show: false
-                },
-                xAxis: [{
-                    gridIndex: 0, type: 'category', axisLine: {
-                        lineStyle: {
-                            color: themeToken('chart-axis')
-                        }
-                    }
-                }, {
-                    gridIndex: 1, type: 'category', axisLine: {
-                        lineStyle: { color: themeToken('chart-axis') }
-                    }
-                }],
-                yAxis: [{
-                    id: 0, gridIndex: 0, name: 'Volts', type: 'value', min: 2.5, max: 4.5, interval: 0.25, position: 'left',
-                    axisLine: {
-                        lineStyle: {
-                            color: themeToken('chart-axis')
-                        }
-                    },
-                    axisLabel: {
-                        formatter: function (value, index) {
-                            return value.toFixed(2);
-                        }
-                    }
-                },
-                {
-                    id: 1,
-                    gridIndex: 0, name: 'Bypass', type: 'value', min: 0,
-                    max: 100, interval: 10, position: 'right',
-                    axisLabel: { formatter: '{value}%' },
-                    splitLine: { show: false },
-                    axisLine: { lineStyle: { type: 'dotted', color: themeToken('chart-axis') } },
-                    axisTick: { show: false }
-                },
-                {
-                    id: 2,
-                    gridIndex: 1,
-                    name: 'Temperature',
-                    type: 'value',
-                    interval: 10,
-                    position: 'left',
-                    axisLine: {
-                        lineStyle: { color: themeToken('chart-axis') }
-                    },
-                    axisLabel: { formatter: '{value}°C' }
-                }],
-                series: [
-                    {
-                        xAxisIndex: 0,
-                        name: 'Voltage',
-                        yAxisIndex: 0,
-                        type: 'bar',
-                        data: [],
-                        markLine: {
-                            silent: true, symbol: 'none', data: markLineData
-                        },
-                        itemStyle: { color: themeToken('chart-bar'), borderRadius: [8, 8, 0, 0] },
-                        label: {
-                            show: true, position: 'insideBottom', distance: 10, align: 'left', verticalAlign: 'middle', rotate: 90, formatter: '{c}V', fontSize: 24, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
-                        }
-                    }, {
-                        // Candle view: body spans the cell's min to max voltage
-                        xAxisIndex: 0,
-                        name: 'Range',
-                        yAxisIndex: 0,
-                        type: 'candlestick',
-                        data: [],
-                        barMaxWidth: 40,
-                        itemStyle: { borderWidth: 1 },
-                        tooltip: {
-                            formatter: function (p) {
-                                // ECharts puts the category index in front of the [open, close, lowest, highest] values
-                                // of a candlestick item, so read from the end of the array
-                                const val = p.data.value;
-                                return p.name + '<br/>Min: ' + val[val.length - 4].toFixed(3) + 'V<br/>Max: ' + val[val.length - 3].toFixed(3) + 'V';
-                            }
-                        }
-                    }, {
-                        // Candle view: zero height candle, drawn as a horizontal line at the current voltage
-                        xAxisIndex: 0,
-                        name: 'Current',
-                        yAxisIndex: 0,
-                        type: 'candlestick',
-                        data: [],
-                        barMaxWidth: 40,
-                        markLine: { silent: true, symbol: 'none', data: [] },
-                        tooltip: {
-                            formatter: function (p) {
-                                // Index comes first, see the Range tooltip above
-                                const val = p.data.value;
-                                return p.name + '<br/>' + val[val.length - 4].toFixed(3) + 'V';
-                            }
-                        }
-                    }, {
-                        xAxisIndex: 0,
-                        name: 'Min V',
-                        yAxisIndex: 0,
-                        type: 'line',
-                        data: [],
-                        label: {
-                            show: true, position: 'bottom', distance: 5, formatter: '{c}V', fontSize: 14, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
-                        },
-                        symbolSize: 16,
-                        symbol: ['circle'],
-                        itemStyle: { color: themeToken('chart-minmax') },
-                        // Only show the symbols, not the line between them
-                        lineStyle: { color: 'transparent' }
-                    }, {
-                        xAxisIndex: 0,
-                        name: 'Max V',
-                        yAxisIndex: 0,
-                        type: 'line',
-                        data: [],
-                        label: {
-                            show: true, position: 'top', distance: 5, formatter: '{c}V', fontSize: 14, color: themeToken('chart-minmax'), fontFamily: themeToken('font-mono')
-                        },
-                        symbolSize: 16,
-                        symbol: ['arrow'],
-                        itemStyle: { color: themeToken('chart-minmax') },
-                        lineStyle: { color: 'transparent' }
-                    }, {
-                        xAxisIndex: 0,
-                        name: 'Bypass',
-                        yAxisIndex: 1,
-                        type: 'line',
-                        data: [],
-                        label: {
-                            show: true, position: 'right', distance: 5, formatter: '{c}%', fontSize: 14, color: themeToken('chart-pwm'), fontFamily: themeToken('font-mono')
-                        },
-                        symbolSize: 16,
-                        symbol: ['square'],
-                        itemStyle: { color: themeToken('chart-pwm') },
-                        lineStyle: { color: 'transparent' }
-                    }, {
-                        xAxisIndex: 1,
-                        yAxisIndex: 2,
-                        name: 'BypassTemperature',
-                        type: 'bar',
-                        data: [],
-                        itemStyle: { color: themeToken('chart-bar'), borderRadius: [8, 8, 0, 0] },
-                        label: {
-                            show: true, position: 'insideBottom', distance: 8,
-                            align: 'left', verticalAlign: 'middle',
-                            rotate: 90, formatter: '{c}°C', fontSize: 20, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
-                        }
-                    }, {
-                        xAxisIndex: 1,
-                        yAxisIndex: 2,
-                        name: 'CellTemperature',
-                        type: 'bar',
-                        data: [],
-                        itemStyle: { color: themeToken('chart-bar'), borderRadius: [8, 8, 0, 0] },
-                        label: {
-                            show: true, position: 'insideBottom', distance: 8,
-                            align: 'left', verticalAlign: 'middle', rotate: 90,
-                            formatter: '{c}°C', fontSize: 20, color: themeToken('chart-label'), fontFamily: themeToken('font-mono')
-                        }
-                    }
-                ],
-                grid: [
-                    {
-                        containLabel: false, left: '4%', right: '4%', bottom: '30%'
-
-                    }, {
-                        containLabel: false, left: '4%', right: '4%', top: '76%'
-                    }]
-            };
-
-
+            // Chart for every cell (the per bank charts are created further down)
             graphCellCount = jsondata.voltages ? jsondata.voltages.length : 0;
-            const showLabels = graphLabelsVisible();
-            for (const element of option.series) {
-                if (element.label) { element.label.show = showLabels; }
-            }
-
-            // use configuration item and data specified to show chart
-            g1.setOption(option);
+            g1.setOption(buildCellChartOption(markLineData, graphCellCount));
 
         }
 
@@ -1386,15 +1429,37 @@ function updateChart(jsondata) {
         }
 
 
-        if (window.g1 != null && $('#graph1').css('display') != 'none') {
-            const candle = (graphMode === 'candle');
+        // Candle view draws each cell from its minimum to maximum, so include those in the voltage
+        // scale.  The scale is worked out once so every chart (including each bank) uses the same one.
+        const candle = (graphMode === 'candle');
+        if (candle) {
+            for (let i = 0; i < voltages.length; i++) {
+                if (Number.isFinite(voltagesmax[i]) && voltagesmax[i] > maxVoltage) { maxVoltage = voltagesmax[i]; }
+                if (Number.isFinite(voltagesmin[i]) && voltagesmin[i] < minVoltage) { minVoltage = voltagesmin[i]; }
+            }
+        }
+
+        // Temperature scale shared by the per bank charts: whole tens of degrees, at least 0 to 30
+        let tempMin = 0;
+        let tempMax = 30;
+        for (const t of tempint.concat(tempext)) {
+            if (Number.isFinite(t.value)) {
+                tempMin = Math.min(tempMin, Math.floor(t.value / 10) * 10);
+                tempMax = Math.max(tempMax, Math.ceil(t.value / 10) * 10);
+            }
+        }
+
+        // Put the cells from (inclusive) to (exclusive) into a chart.
+        // Min V / Max V keep their labels in candle view, but hide their symbols as the candle shows them
+        const fillCellChart = function (chart, from, to, markLines, compact) {
+            const minMaxSymbol = candle ? 0 : (compact ? 9 : 16);
             let candleRange = [];
             let candleCurrent = [];
             let candleMarkLine = [];
 
             if (candle) {
                 let total = 0;
-                for (let i = 0; i < voltages.length; i++) {
+                for (let i = from; i < to; i++) {
                     const v = voltages[i].value;
                     // min/max are null until a module is valid, fall back to the current voltage
                     const lo = Number.isFinite(voltagesmin[i]) ? voltagesmin[i] : v;
@@ -1402,9 +1467,6 @@ function updateChart(jsondata) {
                     const colour = voltages[i].itemStyle.color;
                     const bankColour = colours[bank[i]];
                     total += v;
-
-                    if (hi > maxVoltage) { maxVoltage = hi; }
-                    if (lo < minVoltage) { minVoltage = lo; }
 
                     // Candlestick value order is [open, close, lowest, highest]
                     candleRange.push({
@@ -1418,32 +1480,71 @@ function updateChart(jsondata) {
                 }
 
                 // 'average' markLine type does not apply to candlestick data, so use a fixed y value
-                candleMarkLine = markLineData.map(function (m) {
+                candleMarkLine = markLines.map(function (m) {
                     if (m.type !== 'average') { return m; }
-                    const avg = voltages.length ? Math.round(total / voltages.length * 1000) / 1000 : 0;
+                    const avg = to > from ? Math.round(total / (to - from) * 1000) / 1000 : 0;
                     return { name: m.name, yAxis: avg, lineStyle: m.lineStyle, label: m.label };
                 });
             }
 
-            // Min V / Max V keep their labels in candle view, but hide their symbols as the candle shows them
-            const minMaxSymbol = candle ? 0 : 16;
-
-            g1.setOption({
-                xAxis: { data: labels },
-                yAxis: [{ gridIndex: 0, min: minVoltage, max: maxVoltage }]
+            chart.setOption({
+                xAxis: { data: labels.slice(from, to) },
+                yAxis: compact
+                    ? [{ gridIndex: 0, min: minVoltage, max: maxVoltage }, {}, { gridIndex: 1, min: tempMin, max: tempMax }]
+                    : [{ gridIndex: 0, min: minVoltage, max: maxVoltage }]
                 // markLine belongs to the series - a top-level markLine is ignored by ECharts
-                , series: [{ name: 'Voltage', data: candle ? [] : voltages, markLine: { data: candle ? [] : markLineData } }
+                , series: [{ name: 'Voltage', data: candle ? [] : voltages.slice(from, to), markLine: { data: candle ? [] : markLines } }
                     , { name: 'Range', data: candleRange }
                     , { name: 'Current', data: candleCurrent, markLine: { data: candleMarkLine } }
-                    , { name: 'Min V', data: voltagesmin, symbolSize: minMaxSymbol }
-                    , { name: 'Max V', data: voltagesmax, symbolSize: minMaxSymbol }
-                    , { name: 'Bypass', data: pwm }
-                    , { name: 'BypassTemperature', data: tempint }
-                    , { name: 'CellTemperature', data: tempext }]
+                    , { name: 'Min V', data: voltagesmin.slice(from, to), symbolSize: minMaxSymbol }
+                    , { name: 'Max V', data: voltagesmax.slice(from, to), symbolSize: minMaxSymbol }
+                    , { name: 'Bypass', data: pwm.slice(from, to) }
+                    , { name: 'BypassTemperature', data: tempint.slice(from, to) }
+                    , { name: 'CellTemperature', data: tempext.slice(from, to) }]
             });
+        };
+
+        if (window.g1 != null && $('#graph1').css('display') != 'none') {
+            fillCellChart(g1, 0, voltages.length, markLineData);
         }
 
-
+        // Per bank view: one chart for each bank, all on the same voltage scale
+        const banksOn = graphBanks && graphMode !== '3d';
+        if (!banksOn && gBanks.length > 0) {
+            // Not showing banks any more, free the charts
+            disposeBankCharts();
+        }
+        if (banksOn && jsondata.voltages && jsondata.banks > 0 && voltages.length >= jsondata.banks * jsondata.seriesmodules) {
+            const perBank = jsondata.seriesmodules;
+            if (gBanks.length !== jsondata.banks || graphBankCellCount !== perBank) {
+                disposeBankCharts();
+                graphBankCellCount = perBank;
+                const container = document.getElementById('graphBanks');
+                for (let b = 0; b < jsondata.banks; b++) {
+                    // A heading in the bank colour above each chart
+                    const card = document.createElement('div');
+                    card.className = 'bankcard';
+                    const heading = document.createElement('div');
+                    heading.className = 'banktitle';
+                    const swatch = document.createElement('span');
+                    swatch.style.backgroundColor = colours[b];
+                    heading.appendChild(swatch);
+                    heading.appendChild(document.createTextNode('Bank ' + b));
+                    const div = document.createElement('div');
+                    div.className = 'bankchart';
+                    card.appendChild(heading);
+                    card.appendChild(div);
+                    container.appendChild(card);
+                    const chart = echarts.init(div);
+                    // Only the average line, the bank dividers are not needed
+                    chart.setOption(buildCellChartOption([markLineData[0]], perBank, true));
+                    gBanks.push(chart);
+                }
+            }
+            for (let b = 0; b < gBanks.length; b++) {
+                fillCellChart(gBanks[b], b * perBank, (b + 1) * perBank, [markLineData[0]], true);
+            }
+        }
 
         if (window.g2 != null && $('#graph2').css('display') != 'none' && voltages.length >= jsondata.banks * jsondata.seriesmodules) {
             //Format the data to show as 3D Bar chart
@@ -1523,6 +1624,7 @@ function queryBMS() {
 $(window).on('resize', function () {
     if (g1 != null && g1 != undefined && $('#homePage').is(':visible')) { g1.resize(); }
     if (g2 != null && g2 != undefined && $('#homePage').is(':visible')) { g2.resize(); }
+    if ($('#homePage').is(':visible')) { gBanks.forEach(function (c) { c.resize(); }); }
 });
 
 $(function () {
@@ -1581,12 +1683,17 @@ $(function () {
         event.preventDefault();
         // Use the element id, the link text may be translated
         let choice = this.id.replace('view', '');
-        if (choice === '3d' && window.Graph3DAvailable !== true) {
-            $.notify("3d charts not available", { autoHide: true, className: 'error' });
-            return;
+        if (choice === 'banks') {
+            // A toggle that works with the bar and candle styles
+            graphBanks = !graphBanks;
+        } else {
+            if (choice === '3d' && window.Graph3DAvailable !== true) {
+                $.notify("3d charts not available", { autoHide: true, className: 'error' });
+                return;
+            }
+            if (choice !== 'candle' && choice !== '3d') { choice = 'bar'; }
+            graphMode = choice;
         }
-        if (choice !== 'candle' && choice !== '3d') { choice = 'bar'; }
-        graphMode = choice;
         applyGraphMode();
 
         // Redraw now with the last data, rather than waiting for the next poll
@@ -2715,6 +2822,12 @@ $(function () {
                     const show = graphLabelsVisible();
                     window.g1.setOption({ series: window.g1.getOption().series.map(() => ({ label: { show } })) });
                 }
+                const showBank = graphLabelsVisible(graphBankCellCount);
+                gBanks.forEach(function (c) {
+                    // The marker labels are never shown on these charts
+                    const barLabels = ['Voltage', 'BypassTemperature', 'CellTemperature'];
+                    c.setOption({ series: c.getOption().series.map((x) => ({ label: { show: showBank && barLabels.includes(x.name) } })) });
+                });
                 showSuccess();
             },
             error: function (data) {
