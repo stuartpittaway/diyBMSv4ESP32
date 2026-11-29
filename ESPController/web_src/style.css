@@ -354,11 +354,12 @@ a:hover{text-decoration-color:var(--text)}
 .graphs{height:670px;width:99%}
 /* Per bank view: one chart for each bank in a grid, the page grows to fit them */
 .graphs.banks{height:auto}
-#graphBanks{display:none;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:12px}
+#graphBanks{display:none;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media screen and (max-width:1399px){#graphBanks{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media screen and (max-width:799px){#graphBanks{grid-template-columns:1fr}}
 .graphs.banks #graphBanks{display:grid}
 .bankcard{min-width:0}
 .banktitle{font-size:14px;font-weight:700;margin:4px 0 0 6px;color:var(--text)}
-.banktitle span{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:8px}
 .bankchart{height:340px;min-width:0}
 
 /* Buttons */
@@ -454,6 +455,8 @@ th{font-family:var(--font-ui);text-align:center;font-size:13px;color:var(--text-
 #graphOptions .v a{color:var(--text-dim);text-decoration:none;margin-left:6px}
 #graphOptions .v a:hover{color:var(--text)}
 #graphOptions .v a.active{color:var(--value);text-decoration:underline}
+#graphOptions label{cursor:pointer;margin-top:4px}
+#graphOptions label input{width:auto;margin:0 0 0 6px;vertical-align:middle;cursor:pointer;accent-color:var(--accent)}
 
 /* Toast notifications */
 .toasts{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;flex-direction:column;align-items:center;gap:8px;width:max-content;max-width:min(400px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:hidden;pointer-events:none}
@@ -471,7 +474,6 @@ th{font-family:var(--font-ui);text-align:center;font-size:13px;color:var(--text-
 .page .region{width:98%}
 .header a{float:none;padding:6px 8px;font-size:14px;line-height:20px}
 .graphs{height:475px;width:99%}
-#graphBanks{grid-template-columns:1fr}
 .info .stat{padding:4px 8px}
 .info .stat .t{font-size:7.5pt}
 .info .stat .v{font-size:12pt}

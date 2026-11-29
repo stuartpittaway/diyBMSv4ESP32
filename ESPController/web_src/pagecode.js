@@ -175,14 +175,24 @@ let graphCellCount = 0;
 
 // Home page graph style: 'bar', 'candle' or '3d'. Always starts as 'bar', not saved.
 let graphMode = 'bar';
-// Show one chart per bank (with bar or candle style) instead of one chart of every cell. Not saved.
+// Show one chart per bank (with bar or candle style) instead of one chart of every cell.
+// Remembered in this browser only, the chart style (bar/candle/3D) always starts as bar.
+const GRAPH_BANKS_STORAGE_KEY = 'diybmsGraphBanks';
 let graphBanks = false;
+try {
+    graphBanks = localStorage.getItem(GRAPH_BANKS_STORAGE_KEY) === '1';
+} catch (e) {
+    // Storage blocked (private window etc.) - starts off
+}
 // The per bank charts, and the number of cells in each
 let gBanks = [];
 let graphBankCellCount = 0;
+// Resizes each per bank chart to match its grid cell, whenever that changes
+let bankObserver = null;
 
 // Dispose of the per bank charts and empty the container they live in
 function disposeBankCharts() {
+    if (bankObserver != null) { bankObserver.disconnect(); }
     gBanks.forEach(function (c) { c.dispose(); });
     gBanks = [];
     $("#graphBanks").empty();
@@ -196,7 +206,7 @@ function applyGraphMode() {
     const banksOn = graphBanks && graphMode !== '3d';
     $("#graphOptions a").removeClass("active");
     $("#view" + graphMode).addClass("active");
-    $("#viewbanks").toggleClass("active", banksOn);
+    $("#viewbanks").prop("checked", graphBanks).prop("disabled", graphMode === '3d');
     // The per bank charts are shown by CSS when this class is set
     $(".graphs").toggleClass("banks", banksOn);
     $("#graph1").toggle(graphMode !== '3d' && !banksOn);
@@ -1071,8 +1081,10 @@ function updateChart(jsondata) {
     // Neighbouring banks use clearly different hues so they can be told apart.
     const bankPalette = [];
     for (let i = 1; i <= 8; i++) { bankPalette.push(themeToken('chart-bank-' + i)); }
+    // The per bank view has a heading on each chart, so there all the bars share one colour
+    const banksOn = graphBanks && graphMode !== '3d';
     const colours = [];
-    for (let i = 0; i < 16; i++) { colours.push(bankPalette[i % bankPalette.length]); }
+    for (let i = 0; i < 16; i++) { colours.push(banksOn ? themeToken('chart-bar') : bankPalette[i % bankPalette.length]); }
 
     const red = themeToken('chart-bypass')
 
@@ -1509,7 +1521,6 @@ function updateChart(jsondata) {
         }
 
         // Per bank view: one chart for each bank, all on the same voltage scale
-        const banksOn = graphBanks && graphMode !== '3d';
         if (!banksOn && gBanks.length > 0) {
             // Not showing banks any more, free the charts
             disposeBankCharts();
@@ -1520,25 +1531,39 @@ function updateChart(jsondata) {
                 disposeBankCharts();
                 graphBankCellCount = perBank;
                 const container = document.getElementById('graphBanks');
+                const chartDivs = [];
                 for (let b = 0; b < jsondata.banks; b++) {
-                    // A heading in the bank colour above each chart
+                    // A heading above each chart
                     const card = document.createElement('div');
                     card.className = 'bankcard';
                     const heading = document.createElement('div');
                     heading.className = 'banktitle';
-                    const swatch = document.createElement('span');
-                    swatch.style.backgroundColor = colours[b];
-                    heading.appendChild(swatch);
                     heading.appendChild(document.createTextNode('Bank ' + b));
                     const div = document.createElement('div');
                     div.className = 'bankchart';
                     card.appendChild(heading);
                     card.appendChild(div);
                     container.appendChild(card);
-                    const chart = echarts.init(div);
+                    chartDivs.push(div);
+                }
+
+                if (bankObserver == null && window.ResizeObserver) {
+                    bankObserver = new ResizeObserver(function (entries) {
+                        entries.forEach(function (e) {
+                            const c = echarts.getInstanceByDom(e.target);
+                            if (c) { c.resize(); }
+                        });
+                    });
+                }
+
+                // Only create the charts once every card is in the grid, a chart takes the size
+                // of its cell when it is created and the cells shrink as more cards are added
+                for (let b = 0; b < chartDivs.length; b++) {
+                    const chart = echarts.init(chartDivs[b]);
                     // Only the average line, the bank dividers are not needed
                     chart.setOption(buildCellChartOption([markLineData[0]], perBank, true));
                     gBanks.push(chart);
+                    if (bankObserver != null) { bankObserver.observe(chartDivs[b]); }
                 }
             }
             for (let b = 0; b < gBanks.length; b++) {
@@ -1679,24 +1704,9 @@ $(function () {
     }
 
     applyGraphMode();
-    $("#graphOptions a").on('click', function (event) {
-        event.preventDefault();
-        // Use the element id, the link text may be translated
-        let choice = this.id.replace('view', '');
-        if (choice === 'banks') {
-            // A toggle that works with the bar and candle styles
-            graphBanks = !graphBanks;
-        } else {
-            if (choice === '3d' && window.Graph3DAvailable !== true) {
-                $.notify("3d charts not available", { autoHide: true, className: 'error' });
-                return;
-            }
-            if (choice !== 'candle' && choice !== '3d') { choice = 'bar'; }
-            graphMode = choice;
-        }
-        applyGraphMode();
 
-        // Redraw now with the last data, rather than waiting for the next poll
+    // Redraw now with the last data, rather than waiting for the next poll
+    function redrawGraph() {
         if (lastMonitorData != null) {
             try {
                 updateChart(lastMonitorData);
@@ -1704,6 +1714,37 @@ $(function () {
                 console.error("updateChart failed", e);
             }
         }
+    }
+
+    // Chart style: Bar, Candle or 3D
+    $("#graphOptions a").on('click', function (event) {
+        event.preventDefault();
+        // Use the element id, the link text may be translated
+        let choice = this.id.replace('view', '');
+        if (choice === '3d' && window.Graph3DAvailable !== true) {
+            $.notify("3d charts not available", { autoHide: true, className: 'error' });
+            return;
+        }
+        if (choice !== 'candle' && choice !== '3d') { choice = 'bar'; }
+        graphMode = choice;
+        applyGraphMode();
+        redrawGraph();
+    });
+
+    // Banks: one chart per bank instead of one chart of every cell, works with Bar and Candle
+    $("#viewbanks").on('change', function () {
+        graphBanks = this.checked;
+        try {
+            if (graphBanks) {
+                localStorage.setItem(GRAPH_BANKS_STORAGE_KEY, '1');
+            } else {
+                localStorage.removeItem(GRAPH_BANKS_STORAGE_KEY);
+            }
+        } catch (e) {
+            // Storage blocked - the choice still applies until the page is reloaded
+        }
+        applyGraphMode();
+        redrawGraph();
     });
 
     function calibUpdateSummary(values) {
