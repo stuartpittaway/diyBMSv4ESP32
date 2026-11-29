@@ -57,6 +57,7 @@ esp_err_t post_savedisplaysetting_json_handler(httpd_req_t *req, bool urlEncoded
 esp_err_t post_resetcounters_json_handler(httpd_req_t *req, bool);
 esp_err_t post_erasecoredump_json_handler(httpd_req_t *req, bool);
 esp_err_t post_clearevents_json_handler(httpd_req_t *req, bool);
+esp_err_t post_swapfirmware_json_handler(httpd_req_t *req, bool);
 esp_err_t post_sdmount_json_handler(httpd_req_t *req, bool);
 esp_err_t post_sdunmount_json_handler(httpd_req_t *req, bool);
 esp_err_t post_enableavrprog_json_handler(httpd_req_t *req, bool);

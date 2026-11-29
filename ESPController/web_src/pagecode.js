@@ -2481,6 +2481,18 @@ $(function () {
             $("#otacur").text(", partition " + d.part + ", uptime " + Math.max(0, Math.round(d.uptime || 0)) + " s");
         }
         if (d && d.max) { otaMaxSize = d.max; }
+
+        // The other bank holds the previous firmware, if there is one
+        if (d && d.part !== undefined) {
+            $("#otabankcur").text(d.part);
+        }
+        if (d && d.prevpart) {
+            $("#otabankprev").text(d.prevpart);
+            $("#OtaSwap").prop("disabled", false);
+        } else {
+            $("#otabankprev").text("none");
+            $("#OtaSwap").prop("disabled", true);
+        }
     }
 
     var otaMaxSize = 0;
@@ -2524,6 +2536,29 @@ $(function () {
     function otaRefreshCurrent() {
         $.ajax({ type: "GET", url: "/api/otastatus", dataType: "json", timeout: 3000, cache: false }).done(otaShowCurrent);
     }
+
+    // Switch back to the firmware that was running before the last update
+    $("#OtaSwap").on('click', function () {
+        if (!confirm("Switch back to the previous firmware? The controller restarts afterwards.")) { return true; }
+        var t0 = Date.now();
+        $("#OtaSwap").prop("disabled", true);
+        $("#otaswapinfo").text("Switching ...");
+        $.ajax({ type: 'POST', url: '/post/swapfirmware', data: $.param({ swap: 1 }), dataType: 'json', timeout: 8000 })
+            .done(function (d) {
+                if (d && d.success) {
+                    $("#otaswapinfo").text("Restart requested ...");
+                    setTimeout(ctrlWaitForRestart, 2000, t0, "#otaswapinfo", function () { otaRefreshCurrent(); });
+                } else {
+                    $("#otaswapinfo").text((d && d.message) || "The switch was refused");
+                    otaRefreshCurrent();
+                }
+            })
+            .fail(function () {
+                $("#otaswapinfo").text("The request failed - refresh the page (F5) and check which firmware is running.");
+                otaRefreshCurrent();
+            });
+        return true;
+    });
 
     $("#OtaUpload").on('click', function () {
         var f = $("#otafile")[0].files[0];

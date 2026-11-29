@@ -3,6 +3,8 @@
  *
  * POST /ota?xss=<key>      body: controller firmware image (app partition .bin)
  * GET  /api/otastatus      {"uptime":s,"part":"app0|app1","ver":"...","max":bytes}
+ *                          plus "prevpart" when the other partition holds a firmware (the previous one)
+ * POST /post/swapfirmware  switch back to the previous firmware and restart
  */
 #ifndef DIYBMS_ESP32_OTA_H
 #define DIYBMS_ESP32_OTA_H
@@ -11,6 +13,10 @@
 
 esp_err_t ESP32Ota_UploadHandler(httpd_req_t *req);
 esp_err_t ESP32Ota_StatusHandler(httpd_req_t *req);
+
+// Make the previous firmware (in the other partition) the boot partition.  Returns false and a
+// message if that is not possible.  The caller restarts the controller (ESP32Ota_RestartAfterReply).
+bool ESP32Ota_SwitchToPreviousFirmware(const char **error);
 
 // Weak hook: other features (e.g. a running module firmware update) can override this
 // to refuse a controller update while they are busy.

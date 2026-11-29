@@ -429,6 +429,24 @@ esp_err_t post_resetcounters_json_handler(httpd_req_t *req, bool)
     return SendFailure(req);
 }
 
+// Switch back to the firmware that was running before the last update, then restart
+esp_err_t post_swapfirmware_json_handler(httpd_req_t *req, bool)
+{
+    const char *error = nullptr;
+    if (!ESP32Ota_SwitchToPreviousFirmware(&error))
+    {
+        // An expected refusal (no previous firmware, update running ...) with a message for the web page
+        httpd_resp_set_type(req, "application/json");
+        setNoStoreCacheControl(req);
+        int len = snprintf(httpbuf, BUFSIZE, "{\"success\":false,\"message\":\"%s\"}", error);
+        return httpd_resp_send(req, httpbuf, len);
+    }
+
+    // Reply first so the web page can wait for the restart, then restart
+    SendSuccess(req);
+    ESP32Ota_RestartAfterReply("Switch to previous firmware");
+}
+
 // Clear the event log (a "log cleared" entry is added)
 esp_err_t post_clearevents_json_handler(httpd_req_t *req, bool)
 {
@@ -1306,6 +1324,7 @@ esp_err_t save_data_handler(httpd_req_t *req)
             {"resetcounters", post_resetcounters_json_handler},
             {"erasecoredump", post_erasecoredump_json_handler},
             {"clearevents", post_clearevents_json_handler},
+            {"swapfirmware", post_swapfirmware_json_handler},
             {"sdmount", post_sdmount_json_handler},
             {"sdunmount", post_sdunmount_json_handler},
             {"enableavrprog", post_enableavrprog_json_handler},

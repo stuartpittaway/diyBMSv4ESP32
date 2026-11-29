@@ -1696,6 +1696,20 @@
       </div>
       <div class="prog" id="otaprog"><div></div></div>
       <p id="otainfo" class="note"></p>
+
+      <h2>Previous Firmware</h2>
+      <p>
+        The firmware that was running before the last update stays in the other partition.
+        If the new firmware does not work as it should you can switch back to it. The controller restarts.
+        Settings are not changed, but an older firmware may not understand settings saved by a newer one.
+      </p>
+      <p>
+        Current bank: <strong id="otabankcur"></strong>, previous bank: <strong id="otabankprev">none</strong>
+      </p>
+      <div>
+        <button type="button" id="OtaSwap" disabled>Switch to previous firmware</button>
+      </div>
+      <p id="otaswapinfo" class="note"></p>
     </div>
   </div>
 

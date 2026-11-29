@@ -14,6 +14,10 @@
  * validates the image (header, checksum, SHA256). Only if this succeeds is the new
  * partition set as boot partition. On a transfer or validation error the running
  * firmware stays active. Settings (NVS), WiFi and the file system are not touched.
+ *
+ * The firmware that was running before the update stays in the other partition, so the
+ * controller can be switched back to it (ESP32Ota_SwitchToPreviousFirmware) if the new
+ * firmware does not work out.
  */
 #define USE_ESP_IDF_LOG 1
 static constexpr const char *const TAG = "diybms-ota";
@@ -36,6 +40,13 @@ static constexpr uint8_t ESP_IMAGE_MAGIC = 0xE9;
 
 static volatile bool ota_running = false;
 
+// The other bank holds the previous firmware, if there is one (its app descriptor is present)
+static bool ota_other_firmware(const esp_partition_t **part, esp_app_desc_t *desc)
+{
+    *part = esp_ota_get_next_update_partition(nullptr);
+    return *part != nullptr && esp_ota_get_partition_description(*part, desc) == ESP_OK;
+}
+
 // Default: nothing blocks the update (can be overridden, see esp32_ota.h)
 __attribute__((weak)) const char *ESP32Ota_BlockedReason()
 {
@@ -44,17 +55,66 @@ __attribute__((weak)) const char *ESP32Ota_BlockedReason()
 
 // Uptime, running partition, version and maximum image size.
 // The web page uses the uptime to detect that the controller has restarted.
+// "prevpart" is only there when the other bank holds a firmware (the previous one).
 esp_err_t ESP32Ota_StatusHandler(httpd_req_t *req)
 {
-    char buf[192];
+    char buf[240];
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
-    int n = snprintf(buf, sizeof(buf), "{\"uptime\":%lu,\"part\":\"%s\",\"ver\":\"%s\",\"max\":%lu}",
-                     (unsigned long)(esp_timer_get_time() / 1000000ULL), running ? running->label : "?", GIT_VERSION,
-                     (unsigned long)(next ? next->size : 0));
+
+    JsonDocument d;
+    d["uptime"] = (unsigned long)(esp_timer_get_time() / 1000000ULL);
+    d["part"] = running ? running->label : "?";
+    d["ver"] = GIT_VERSION;
+    d["max"] = (unsigned long)(next ? next->size : 0);
+
+    const esp_partition_t *other = nullptr;
+    esp_app_desc_t desc;
+    if (ota_other_firmware(&other, &desc))
+    {
+        d["prevpart"] = other->label;
+    }
+
+    size_t n = serializeJson(d, buf, sizeof(buf));
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, buf, n);
+}
+
+// Make the previous firmware (the other partition) the one that starts next.  The caller restarts
+// the controller.  esp_ota_set_boot_partition() checks the image again (header, checksum, SHA256),
+// so an empty or damaged partition is refused and the running firmware stays active.
+bool ESP32Ota_SwitchToPreviousFirmware(const char **error)
+{
+    if (ota_running)
+    {
+        *error = "A controller update is already running";
+        return false;
+    }
+
+    const char *blocked = ESP32Ota_BlockedReason();
+    if (blocked != nullptr)
+    {
+        *error = blocked;
+        return false;
+    }
+
+    const esp_partition_t *other = nullptr;
+    esp_app_desc_t desc;
+    if (!ota_other_firmware(&other, &desc))
+    {
+        *error = "There is no previous firmware to switch to";
+        return false;
+    }
+
+    if (esp_ota_set_boot_partition(other) != ESP_OK)
+    {
+        *error = "The previous firmware failed its image check - the running firmware stays active";
+        return false;
+    }
+
+    ESP_LOGW(TAG, "Switching to the previous firmware in %s", other->label);
+    return true;
 }
 
 static esp_err_t ota_reply(httpd_req_t *req, bool ok, const char *msg, size_t bodyRead)
