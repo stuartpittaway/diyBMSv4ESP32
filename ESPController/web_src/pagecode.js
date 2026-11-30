@@ -1895,12 +1895,24 @@ $(function () {
         }
     }
 
+    // Before NTP has set the clock the controller time is around 1970, show the start number
+    // and the time since that start instead, e.g. "Start 3 + 00:12:05"
+    function eventTime(e) {
+        if (e.t >= 1577836800) {
+            return new Date(e.t * 1000).toLocaleString();
+        }
+        const pad = function (v) { return String(v).padStart(2, '0'); };
+        const days = Math.floor(e.up / 86400);
+        const hms = pad(Math.floor(e.up / 3600) % 24) + ":" + pad(Math.floor(e.up / 60) % 60) + ":" + pad(e.up % 60);
+        return "Start " + e.s + " + " + (days > 0 ? days + "d " : "") + hms;
+    }
+
     function loadEvents() {
         $.getJSON("/api/events", function (data) {
             const body = $("#eventsTable tbody").empty();
             $.each(data.events, function (index, e) {
                 const row = $("<tr></tr>");
-                row.append($("<td></td>").text(new Date(e.t * 1000).toLocaleString()));
+                row.append($("<td></td>").text(eventTime(e)));
                 row.append($("<td></td>").text(eventText(e)));
                 body.append(row);
             });

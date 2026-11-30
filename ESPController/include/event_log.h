@@ -43,18 +43,24 @@ enum class RuleChangeReason : uint8_t
 // Stored in EventEntry.measured when there is no measured value (e.g. emergency stop, BMS error)
 static constexpr int32_t EVENT_NO_MEASUREMENT = INT32_MIN;
 
-// 16 bytes
+// 24 bytes
 struct EventEntry
 {
   // Seconds since 1970 (UTC) as reported by the controller clock at the time.  Not corrected
-  // if the clock was not yet set by NTP, so early entries may carry a 1970 date.
+  // if the clock was not yet set by NTP, so early entries may carry a 1970 date: start and
+  // uptime below still tell when they happened.
   uint32_t time;
+  // Seconds since the controller started
+  uint32_t uptime;
+  // Start number the entry belongs to (low 16 bits of the start counter)
+  uint16_t start;
   EventType type;
   // Rule number, relay number (zero based), error/warning code or new charge mode
   uint8_t id;
   // Relay: 1=on 0=off 2=pulsed (pulse relay).  Charge mode: previous mode.  Rules: RuleChangeReason
   uint8_t arg;
   uint8_t reserved;
+  uint8_t spare[2];
   // Rules: the threshold (trigger value when triggered, hysteresis value when cleared)
   int32_t value;
   // Rules: the measured value that crossed the threshold (same unit as the threshold),

@@ -9,10 +9,13 @@ static constexpr const char *const TAG = "diybms-events";
 #include <esp_attr.h>
 #include <esp_system.h>
 #include <esp_rom_crc.h>
+#include <esp_timer.h>
 #include "event_log.h"
 #include "Rules.h"
 
 EventLog eventlog;
+
+static_assert(sizeof(EventEntry) == 24, "EventEntry layout changed, check the padding and the comment in event_log.h");
 
 // Everything that has to survive a restart lives in RTC memory.  RTC_NOINIT_ATTR is not
 // cleared at start up, so a power loss leaves random data: magic and CRC catch that.
@@ -86,14 +89,18 @@ void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value, int32
   time_t now;
   time(&now);
   e.time = (uint32_t)now;
+  e.uptime = (uint32_t)(esp_timer_get_time() / 1000000LL);
   e.type = type;
   e.id = id;
   e.arg = arg;
   e.reserved = 0;
+  e.spare[0] = 0;
+  e.spare[1] = 0;
   e.value = value;
   e.measured = measured;
 
   portENTER_CRITICAL(&event_log_mux);
+  e.start = (uint16_t)s_log.starts;
   s_log.entries[s_log.head] = e;
   s_log.head = (s_log.head + 1) % CAPACITY;
   if (s_log.count < CAPACITY)
@@ -212,9 +219,9 @@ esp_err_t EventLog::GenerateJSON(httpd_req_t *req, char buffer[], int bufferLenM
   {
     const EventEntry &e = copy[i];
     used += snprintf(&buffer[used], bufferLenMax - used,
-                     "%s{\"t\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":%d,\"n\":\"%s\"",
+                     "%s{\"t\":%u,\"s\":%u,\"up\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":%d,\"n\":\"%s\"",
                      (i == (int)n - 1) ? "" : ",",
-                     (unsigned)e.time, (unsigned)e.type, (unsigned)e.id, (unsigned)e.arg, (int)e.value, EventName(e));
+                     (unsigned)e.time, (unsigned)e.start, (unsigned)e.uptime, (unsigned)e.type, (unsigned)e.id, (unsigned)e.arg, (int)e.value, EventName(e));
     // Measured value, left out when there is none
     if (e.measured != EVENT_NO_MEASUREMENT)
     {
