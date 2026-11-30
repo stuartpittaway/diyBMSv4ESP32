@@ -1449,11 +1449,14 @@ void pulse_relay_off(const TimerHandle_t)
     ProcessRules();
 
     RelayState relay[RELAY_TOTAL];
+    // Rule that decided the state of each relay, for the event log
+    uint8_t relayCause[RELAY_TOTAL];
 
     // Set defaults based on configuration
     for (int8_t y = 0; y < RELAY_TOTAL; y++)
     {
       relay[y] = mysettings.rulerelaydefault[y] == RELAY_ON ? RELAY_ON : RELAY_OFF;
+      relayCause[y] = EVENT_NO_RULE;
     }
 
     // Test the rules (in reverse order)
@@ -1466,6 +1469,8 @@ void pulse_relay_off(const TimerHandle_t)
           // Dont change relay if its set to ignore/X
           if (mysettings.rulerelaystate[n][y] != RELAY_X)
           {
+            // Rules are tested in reverse order, so the lowest rule number wins
+            relayCause[y] = (uint8_t)n;
             if (mysettings.rulerelaystate[n][y] == RELAY_ON)
             {
               relay[y] = RELAY_ON;
@@ -1496,14 +1501,15 @@ void pulse_relay_off(const TimerHandle_t)
 
         if (mysettings.relaytype[n] != RELAY_PULSE)
         {
-          eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0);
+          eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0, 0,
+                       EVENT_NO_MEASUREMENT, relayCause[n]);
         }
         else if (relay[n] == RelayState::RELAY_ON)
         {
           // A pulse relay only gives a short pulse when it changes to on, pulse_relay_off()
           // switches the output off again a moment later.  The change back to off does nothing
           // at the output, so it is not recorded.
-          eventlog.Add(EventType::RelayChanged, n, 2);
+          eventlog.Add(EventType::RelayChanged, n, 2, 0, EVENT_NO_MEASUREMENT, relayCause[n]);
         }
 
         if (mysettings.relaytype[n] == RELAY_PULSE)

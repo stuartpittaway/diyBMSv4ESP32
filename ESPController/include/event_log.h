@@ -43,6 +43,9 @@ enum class RuleChangeReason : uint8_t
 // Stored in EventEntry.measured when there is no measured value (e.g. emergency stop, BMS error)
 static constexpr int32_t EVENT_NO_MEASUREMENT = INT32_MIN;
 
+// EventEntry.cause when no rule decided the relay state
+static constexpr uint8_t EVENT_NO_RULE = 0xFF;
+
 // 24 bytes
 struct EventEntry
 {
@@ -59,7 +62,9 @@ struct EventEntry
   uint8_t id;
   // Relay: 1=on 0=off 2=pulsed (pulse relay).  Charge mode: previous mode.  Rules: RuleChangeReason
   uint8_t arg;
-  uint8_t reserved;
+  // Relay: number of the rule that decided the new state, EVENT_NO_RULE = the default state
+  // from the relay settings (no rule active for this relay)
+  uint8_t cause;
   uint8_t spare[2];
   // Rules: the threshold (trigger value when triggered, hysteresis value when cleared)
   int32_t value;
@@ -78,7 +83,8 @@ public:
   void Init();
 
   // Safe to call from any task, never blocks.  Ignored until Init() has been called.
-  void Add(EventType type, uint8_t id, uint8_t arg = 0, int32_t value = 0, int32_t measured = EVENT_NO_MEASUREMENT);
+  void Add(EventType type, uint8_t id, uint8_t arg = 0, int32_t value = 0, int32_t measured = EVENT_NO_MEASUREMENT,
+           uint8_t cause = EVENT_NO_RULE);
 
   // Compare the active error (or warning) codes with the previous call and record each code
   // that appeared (ErrorSet/WarningSet) or went away (ErrorCleared/WarningCleared).

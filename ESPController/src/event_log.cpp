@@ -39,7 +39,7 @@ struct EventLogData
 // The size of the whole log is part of the magic, so a firmware with a different layout
 // (e.g. another CAPACITY or entry size) starts a new log instead of misreading the old one.
 // Change the base value when the layout changes but the size stays the same.
-static constexpr uint32_t EVENT_LOG_MAGIC = 0x45564C31 ^ ((uint32_t)sizeof(EventLogData) << 16);
+static constexpr uint32_t EVENT_LOG_MAGIC = 0x45564C32 ^ ((uint32_t)sizeof(EventLogData) << 16);
 
 static RTC_NOINIT_ATTR EventLogData s_log;
 
@@ -78,7 +78,7 @@ void EventLog::Init()
   Add(EventType::ControllerStart, (uint8_t)reason, 0, (int32_t)starts);
 }
 
-void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value, int32_t measured)
+void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value, int32_t measured, uint8_t cause)
 {
   if (!s_ready)
   {
@@ -93,7 +93,7 @@ void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value, int32
   e.type = type;
   e.id = id;
   e.arg = arg;
-  e.reserved = 0;
+  e.cause = cause;
   e.spare[0] = 0;
   e.spare[1] = 0;
   e.value = value;
@@ -183,6 +183,11 @@ static const char *EventName(const EventEntry &e)
   case EventType::WarningCleared:
     if (e.id <= MAXIMUM_InternalWarningCode)
       return Rules::InternalWarningCodeDescription.at(e.id);
+    break;
+  case EventType::RelayChanged:
+    // The rule that switched the relay, empty for the default state
+    if (e.cause <= MAXIMUM_RuleNumber)
+      return Rules::RuleTextDescription.at(e.cause);
     break;
   default:
     break;
