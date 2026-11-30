@@ -253,20 +253,20 @@ void Rules::RunRules(
     else
     {
         // We don't have valid current monitor readings, so the rule is ALWAYS false
-        setRuleStatus(Rule::CurrentMonitorOverCurrentAmps, false);
-        setRuleStatus(Rule::CurrentMonitorOverVoltage, false);
-        setRuleStatus(Rule::CurrentMonitorUnderVoltage, false);
+        setRuleStatus(Rule::CurrentMonitorOverCurrentAmps, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::CurrentMonitorOverVoltage, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::CurrentMonitorUnderVoltage, false, RuleChangeReason::NoValidData);
     }
 
     // At least 1 module is zero volt - not a problem whilst we are in stabilizing start up mode
     if (zeroVoltageModuleCount > 0 || invalidModuleCount > 0)
     {
-        setRuleStatus(Rule::ModuleOverVoltage, false);
-        setRuleStatus(Rule::ModuleUnderVoltage, false);
-        setRuleStatus(Rule::ModuleOverTemperatureInternal, false);
-        setRuleStatus(Rule::ModuleUnderTemperatureInternal, false);
-        setRuleStatus(Rule::ModuleOverTemperatureExternal, false);
-        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false);
+        setRuleStatus(Rule::ModuleOverVoltage, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderVoltage, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleOverTemperatureInternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderTemperatureInternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleOverTemperatureExternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false, RuleChangeReason::NoValidData);
 
         // Abort processing any more rules until controller is stable/running state
         UpdateActiveRuleCount();
@@ -296,8 +296,8 @@ void Rules::RunRules(
     }
     else
     {
-        setRuleStatus(Rule::ModuleOverTemperatureExternal, false);
-        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false);
+        setRuleStatus(Rule::ModuleOverTemperatureExternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false, RuleChangeReason::NoValidData);
     }
 
     // Individual cell over/under temperature (internal probe)
@@ -707,7 +707,7 @@ void Rules::CalculateChargingMode(const diybms_eeprom_settings *mysettings, cons
     }
 }
 
-void Rules::setRuleStatus(Rule r, bool value)
+void Rules::setRuleStatus(Rule r, bool value, RuleChangeReason reason)
 {
     if (ruleOutcome(r) != value)
     {
@@ -715,9 +715,14 @@ void Rules::setRuleStatus(Rule r, bool value)
         ESP_LOGI(TAG, "Rule %s state=%u", RuleTextDescription.at(r), (uint8_t)value);
 
         // Every change is recorded here, rules can trigger and clear within seconds.
-        // Triggered: the trigger value.  Cleared: the hysteresis value it had to get back past
-        eventlog.Add(value ? EventType::RuleTriggered : EventType::RuleCleared, (uint8_t)r, 0,
-                     value ? mysettings.rulevalue[r] : mysettings.rulehysteresis[r]);
+        // Triggered: the trigger value.  Cleared: the hysteresis value it had to get back past.
+        // A rule forced off (no valid data, reset) did not cross a threshold, so no value then.
+        int32_t threshold = 0;
+        if (reason == RuleChangeReason::Threshold)
+        {
+            threshold = value ? mysettings.rulevalue[r] : mysettings.rulehysteresis[r];
+        }
+        eventlog.Add(value ? EventType::RuleTriggered : EventType::RuleCleared, (uint8_t)r, (uint8_t)reason, threshold);
     }
 }
 

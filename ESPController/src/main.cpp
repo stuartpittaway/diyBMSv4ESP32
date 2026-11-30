@@ -4058,6 +4058,9 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
 
   esp_core_dump_init();
 
+  // Before anything can add events: keeps the log of the previous run after a restart/crash
+  eventlog.Init();
+
   BuildHostname();
   hal.ConfigurePins();
   hal.ConfigureI2C(TCA6408Interrupt, TCA9534AInterrupt, TCA6416AInterrupt);

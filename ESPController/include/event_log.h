@@ -9,8 +9,9 @@
 // A small log of state changes (not values sampled on a timer): which rule triggered or
 // cleared and when, relay changes, errors/warnings appearing and going away, charge mode changes.
 //
-// Held in ordinary RAM as a fixed size ring buffer, the oldest entries are overwritten.
-// It is lost on reboot by design.
+// Held as a fixed size ring buffer in RTC memory, the oldest entries are overwritten.
+// It survives a software restart, an OTA update, a crash or a watchdog reset (protected by a
+// magic number and a CRC), but is lost when the power is removed.
 enum class EventType : uint8_t
 {
   RuleTriggered = 1,
@@ -21,7 +22,21 @@ enum class EventType : uint8_t
   WarningSet = 6,
   WarningCleared = 7,
   ChargeModeChanged = 8,
-  LogCleared = 9
+  LogCleared = 9,
+  // id = esp_reset_reason_t, value = start number since the log was created
+  ControllerStart = 10
+};
+
+// Why a rule changed state, stored in EventEntry.arg for RuleTriggered/RuleCleared
+enum class RuleChangeReason : uint8_t
+{
+  // Trigger value or hysteresis value was crossed
+  Threshold = 0,
+  // Forced off because there were no valid readings (modules missing/zero volt, no current
+  // monitor readings, no external temperature sensor)
+  NoValidData = 1,
+  // All rules were reset, e.g. from the web page
+  Reset = 2
 };
 
 // 12 bytes
@@ -33,7 +48,7 @@ struct EventEntry
   EventType type;
   // Rule number, relay number (zero based), error/warning code or new charge mode
   uint8_t id;
-  // Relay: 1=on 0=off.  Charge mode: previous mode
+  // Relay: 1=on 0=off.  Charge mode: previous mode.  Rules: RuleChangeReason
   uint8_t arg;
   uint8_t reserved;
   // Rules: the threshold (trigger value when triggered, hysteresis value when cleared)
@@ -45,7 +60,11 @@ class EventLog
 public:
   static const uint16_t CAPACITY = 50;
 
-  // Safe to call from any task, never blocks
+  // Call once, early in setup().  Keeps the log after a restart if it is intact, creates a new
+  // one after a power loss, then adds a ControllerStart entry with the reset reason.
+  void Init();
+
+  // Safe to call from any task, never blocks.  Ignored until Init() has been called.
   void Add(EventType type, uint8_t id, uint8_t arg = 0, int32_t value = 0);
 
   // Remove all events, a LogCleared entry is then added
@@ -53,13 +72,6 @@ public:
 
   // Output the events as JSON, newest first
   esp_err_t GenerateJSON(httpd_req_t *req, char buffer[], int bufferLenMax);
-
-private:
-  EventEntry entries[CAPACITY];
-  // Index the next event is written to
-  uint16_t head = 0;
-  // Number of valid entries, up to CAPACITY
-  uint16_t count = 0;
 };
 
 extern EventLog eventlog;

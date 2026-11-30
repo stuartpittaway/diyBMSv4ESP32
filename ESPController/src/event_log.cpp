@@ -5,16 +5,80 @@ static constexpr const char *const TAG = "diybms-events";
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
+#include <esp_attr.h>
+#include <esp_system.h>
+#include <esp_rom_crc.h>
 #include "event_log.h"
 #include "Rules.h"
 
 EventLog eventlog;
 
+// Everything that has to survive a restart lives in RTC memory.  RTC_NOINIT_ATTR is not
+// cleared at start up, so a power loss leaves random data: magic and CRC catch that.
+struct EventLogData
+{
+  uint32_t magic;
+  // Index the next event is written to
+  uint16_t head;
+  // Number of valid entries, up to CAPACITY
+  uint16_t count;
+  // Counts up with every start, since the log was created
+  uint32_t starts;
+  EventEntry entries[EventLog::CAPACITY];
+  // Over all of the above
+  uint32_t crc;
+};
+
+// The size of the whole log is part of the magic, so a firmware with a different layout
+// (e.g. another CAPACITY or entry size) starts a new log instead of misreading the old one.
+// Change the base value when the layout changes but the size stays the same.
+static constexpr uint32_t EVENT_LOG_MAGIC = 0x45564C31 ^ ((uint32_t)sizeof(EventLogData) << 16);
+
+static RTC_NOINIT_ATTR EventLogData s_log;
+
+// Set by Init(), ordinary RAM so it is false at every start
+static bool s_ready = false;
+
 // Protects the ring buffer.  Only ever held for a few instructions (one entry in, or one copy out)
 static portMUX_TYPE event_log_mux = portMUX_INITIALIZER_UNLOCKED;
 
+static uint32_t LogCrc()
+{
+  return esp_rom_crc32_le(0, (const uint8_t *)&s_log, offsetof(EventLogData, crc));
+}
+
+void EventLog::Init()
+{
+  const esp_reset_reason_t reason = esp_reset_reason();
+
+  portENTER_CRITICAL(&event_log_mux);
+  const bool intact = reason != ESP_RST_POWERON && s_log.magic == EVENT_LOG_MAGIC &&
+                      s_log.head < CAPACITY && s_log.count <= CAPACITY && s_log.crc == LogCrc();
+  if (!intact)
+  {
+    memset(&s_log, 0, sizeof(s_log));
+    s_log.magic = EVENT_LOG_MAGIC;
+  }
+  s_log.starts++;
+  s_log.crc = LogCrc();
+  const uint32_t starts = s_log.starts;
+  s_ready = true;
+  portEXIT_CRITICAL(&event_log_mux);
+
+  ESP_LOGI(TAG, "Event log %s, %u entries, start %u, reset reason %u", intact ? "kept" : "created",
+           s_log.count, starts, (unsigned)reason);
+
+  Add(EventType::ControllerStart, (uint8_t)reason, 0, (int32_t)starts);
+}
+
 void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value)
 {
+  if (!s_ready)
+  {
+    return;
+  }
+
   EventEntry e;
   time_t now;
   time(&now);
@@ -26,20 +90,22 @@ void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value)
   e.value = value;
 
   portENTER_CRITICAL(&event_log_mux);
-  entries[head] = e;
-  head = (head + 1) % CAPACITY;
-  if (count < CAPACITY)
+  s_log.entries[s_log.head] = e;
+  s_log.head = (s_log.head + 1) % CAPACITY;
+  if (s_log.count < CAPACITY)
   {
-    count++;
+    s_log.count++;
   }
+  s_log.crc = LogCrc();
   portEXIT_CRITICAL(&event_log_mux);
 }
 
 void EventLog::Clear()
 {
   portENTER_CRITICAL(&event_log_mux);
-  head = 0;
-  count = 0;
+  s_log.head = 0;
+  s_log.count = 0;
+  s_log.crc = LogCrc();
   portEXIT_CRITICAL(&event_log_mux);
 
   Add(EventType::LogCleared, 0);
@@ -82,12 +148,12 @@ esp_err_t EventLog::GenerateJSON(httpd_req_t *req, char buffer[], int bufferLenM
 
   uint16_t n;
   portENTER_CRITICAL(&event_log_mux);
-  n = count;
+  n = s_log.count;
   // Oldest entry first
-  uint16_t first = (head + CAPACITY - count) % CAPACITY;
+  uint16_t first = (s_log.head + CAPACITY - s_log.count) % CAPACITY;
   for (uint16_t i = 0; i < n; i++)
   {
-    copy[i] = entries[(first + i) % CAPACITY];
+    copy[i] = s_log.entries[(first + i) % CAPACITY];
   }
   portEXIT_CRITICAL(&event_log_mux);
 

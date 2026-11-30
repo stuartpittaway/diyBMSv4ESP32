@@ -1866,10 +1866,21 @@ $(function () {
     // Event log: rule/relay/error/warning/charge mode changes
     const eventChargeModes = ['standard', 'absorb', 'floating', 'dynamic', 'stopped'];
 
+    // esp_reset_reason_t
+    const eventResetReasons = ['unknown', 'power on', 'external pin', 'software restart (e.g. OTA)', 'crash (panic)',
+        'interrupt watchdog', 'task watchdog', 'other watchdog', 'deep sleep', 'brownout', 'SDIO'];
+
+    // RuleChangeReason in e.a: 0 = threshold crossed, 1 = no valid data, 2 = all rules reset
+    function ruleChangeText(e, triggered) {
+        if (e.a === 1) return " (no valid data)";
+        if (e.a === 2) return " (rules reset)";
+        return triggered ? " (threshold " + e.v + ")" : " (hysteresis " + e.v + ")";
+    }
+
     function eventText(e) {
         switch (e.ty) {
-            case 1: return e.n + " triggered (threshold " + e.v + ")";
-            case 2: return e.n + " cleared (hysteresis " + e.v + ")";
+            case 1: return e.n + " triggered" + ruleChangeText(e, true);
+            case 2: return e.n + " cleared" + ruleChangeText(e, false);
             case 3: return "Relay " + (e.id + 1) + (e.a ? " on" : " off");
             case 4: return "Error: " + e.n;
             case 5: return "Error cleared: " + e.n;
@@ -1877,6 +1888,7 @@ $(function () {
             case 7: return "Warning cleared: " + e.n;
             case 8: return "Charge mode " + (eventChargeModes[e.a] || e.a) + " to " + (eventChargeModes[e.id] || e.id);
             case 9: return "Event log cleared";
+            case 10: return "Controller start " + e.v + ", reset reason: " + (eventResetReasons[e.id] || e.id);
             default: return "Event " + e.ty;
         }
     }

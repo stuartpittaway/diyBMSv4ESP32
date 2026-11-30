@@ -5,6 +5,7 @@
 
 #include "defines.h"
 #include "shared_data_lock.h"
+#include "event_log.h"
 
 // Needs to match the ordering on the HTML screen
 // You also need to update "RuleTextDescription" (Rules.cpp)
@@ -157,7 +158,8 @@ public:
     /// @brief Set a rule status
     /// @param r Rule to change
     /// @param value True = rule is active
-    void setRuleStatus(Rule r, bool value);
+    /// @param reason Why it changed, recorded in the event log
+    void setRuleStatus(Rule r, bool value, RuleChangeReason reason = RuleChangeReason::Threshold);
 
     // True if at least 1 module has an external temp sensor fitted
     bool moduleHasExternalTempSensor;
@@ -195,7 +197,7 @@ public:
     {
         for (size_t i = 0; i <= MAXIMUM_RuleNumber; i++)
         {
-            setRuleStatus((Rule)i, false);
+            setRuleStatus((Rule)i, false, RuleChangeReason::Reset);
         }
     }
 
