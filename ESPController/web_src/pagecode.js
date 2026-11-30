@@ -1870,13 +1870,29 @@ $(function () {
     const eventResetReasons = ['unknown', 'power on', 'external pin', 'software restart (e.g. OTA)', 'crash (panic)',
         'interrupt watchdog', 'task watchdog', 'other watchdog', 'deep sleep', 'brownout', 'SDIO'];
 
+    // Unit of each rule value, same order as "enum Rule" (and as the Rules page)
+    const eventRuleUnits = ['', '', ' A', ' mV', ' mV', ' °C', ' °C', ' °C', ' °C',
+        ' mV', ' mV', ' mV', ' mV', ' mV', 'time', 'time'];
+
+    function ruleValueText(rule, v) {
+        const unit = eventRuleUnits[rule];
+        if (unit === 'time') {
+            // Timer rules: minutes since midnight
+            return String(Math.floor(v / 60)).padStart(2, '0') + ":" + String(v % 60).padStart(2, '0');
+        }
+        return v + (unit || '');
+    }
+
     // RuleChangeReason in e.a: 0 = threshold crossed, 1 = no valid data, 2 = all rules reset
     function ruleChangeText(e, triggered) {
         if (e.a === 1) return " (no valid data)";
         if (e.a === 2) return " (rules reset)";
         // e.m is the measured value, missing for rules without one (emergency stop, BMS error)
-        const measured = (e.m !== undefined) ? e.m + ", " : "";
-        return triggered ? " (" + measured + "threshold " + e.v + ")" : " (" + measured + "hysteresis " + e.v + ")";
+        const measured = (e.m !== undefined) ? ruleValueText(e.id, e.m) + ", " : "";
+        // Timer rules: the two values are a start and an end time
+        const isTimer = eventRuleUnits[e.id] === 'time';
+        const label = triggered ? (isTimer ? "start" : "threshold") : (isTimer ? "end" : "hysteresis");
+        return " (" + measured + label + " " + ruleValueText(e.id, e.v) + ")";
     }
 
     function eventText(e) {
