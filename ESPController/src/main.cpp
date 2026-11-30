@@ -1493,7 +1493,17 @@ void pulse_relay_off(const TimerHandle_t)
         // Record the previous state of the relay, to use on the next loop to prevent chatter
         previousRelayState[n] = relay[n];
 
-        eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0);
+        if (mysettings.relaytype[n] != RELAY_PULSE)
+        {
+          eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0);
+        }
+        else if (relay[n] == RelayState::RELAY_ON)
+        {
+          // A pulse relay only gives a short pulse when it changes to on, pulse_relay_off()
+          // switches the output off again a moment later.  The change back to off does nothing
+          // at the output, so it is not recorded.
+          eventlog.Add(EventType::RelayChanged, n, 2);
+        }
 
         if (mysettings.relaytype[n] == RELAY_PULSE)
         {

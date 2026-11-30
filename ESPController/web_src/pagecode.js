@@ -1881,7 +1881,7 @@ $(function () {
         switch (e.ty) {
             case 1: return e.n + " triggered" + ruleChangeText(e, true);
             case 2: return e.n + " cleared" + ruleChangeText(e, false);
-            case 3: return "Relay " + (e.id + 1) + (e.a ? " on" : " off");
+            case 3: return "Relay " + (e.id + 1) + (e.a === 2 ? " pulsed" : (e.a ? " on" : " off"));
             case 4: return "Error: " + e.n;
             case 5: return "Error cleared: " + e.n;
             case 6: return "Warning: " + e.n;

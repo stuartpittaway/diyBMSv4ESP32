@@ -48,7 +48,7 @@ struct EventEntry
   EventType type;
   // Rule number, relay number (zero based), error/warning code or new charge mode
   uint8_t id;
-  // Relay: 1=on 0=off.  Charge mode: previous mode.  Rules: RuleChangeReason
+  // Relay: 1=on 0=off 2=pulsed (pulse relay).  Charge mode: previous mode.  Rules: RuleChangeReason
   uint8_t arg;
   uint8_t reserved;
   // Rules: the threshold (trigger value when triggered, hysteresis value when cleared)
