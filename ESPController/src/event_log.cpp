@@ -15,6 +15,9 @@ static constexpr const char *const TAG = "diybms-events";
 
 EventLog eventlog;
 
+// Largest JSON text of one event, about 150 bytes are used today
+static constexpr int EVENT_JSON_ENTRY_MAX = 256;
+
 static_assert(sizeof(EventEntry) == 24, "EventEntry layout changed, check the padding and the comment in event_log.h");
 
 // Everything that has to survive a restart lives in RTC memory.  RTC_NOINIT_ATTR is not
@@ -219,32 +222,49 @@ esp_err_t EventLog::GenerateJSON(httpd_req_t *req, char buffer[], int bufferLenM
   httpd_resp_send_chunk(req, buffer, used);
   used = 0;
 
-  // Newest first
+  // Newest first.  Each entry is formatted into its own small buffer first, so a long entry can
+  // never write past the end of the response buffer, whatever fields or names are added later.
   for (int i = (int)n - 1; i >= 0; i--)
   {
     const EventEntry &e = copy[i];
-    used += snprintf(&buffer[used], bufferLenMax - used,
-                     "%s{\"t\":%u,\"s\":%u,\"up\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":%d,\"n\":\"%s\"",
-                     (i == (int)n - 1) ? "" : ",",
-                     (unsigned)e.time, (unsigned)e.start, (unsigned)e.uptime, (unsigned)e.type, (unsigned)e.id, (unsigned)e.arg, (int)e.value, EventName(e));
+    char entry[EVENT_JSON_ENTRY_MAX];
+    int len = snprintf(entry, sizeof(entry),
+                       "%s{\"t\":%u,\"s\":%u,\"up\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":%d,\"n\":\"%s\"",
+                       (i == (int)n - 1) ? "" : ",",
+                       (unsigned)e.time, (unsigned)e.start, (unsigned)e.uptime, (unsigned)e.type, (unsigned)e.id,
+                       (unsigned)e.arg, (int)e.value, EventName(e));
     // Measured value, left out when there is none
-    if (e.measured != EVENT_NO_MEASUREMENT)
+    if (e.measured != EVENT_NO_MEASUREMENT && len < (int)sizeof(entry))
     {
-      used += snprintf(&buffer[used], bufferLenMax - used, ",\"m\":%d", (int)e.measured);
+      len += snprintf(&entry[len], sizeof(entry) - len, ",\"m\":%d", (int)e.measured);
     }
     // Relay: number of the rule that switched it, so the web page can show its own (translated) name
-    if (e.type == EventType::RelayChanged && e.cause != EVENT_NO_RULE)
+    if (e.type == EventType::RelayChanged && e.cause != EVENT_NO_RULE && len < (int)sizeof(entry))
     {
-      used += snprintf(&buffer[used], bufferLenMax - used, ",\"c\":%u", (unsigned)e.cause);
+      len += snprintf(&entry[len], sizeof(entry) - len, ",\"c\":%u", (unsigned)e.cause);
     }
-    used += snprintf(&buffer[used], bufferLenMax - used, "}");
+    if (len < (int)sizeof(entry))
+    {
+      len += snprintf(&entry[len], sizeof(entry) - len, "}");
+    }
 
-    // Send what we have once there is not room for another entry
-    if (used > bufferLenMax - 160)
+    if (len >= (int)sizeof(entry))
+    {
+      // Cannot happen with the current fields (about 150 bytes at most), but never send broken JSON
+      ESP_LOGE(TAG, "Event entry too long for JSON (%d bytes)", len);
+      len = snprintf(entry, sizeof(entry), "%s{\"t\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":0,\"n\":\"\"}",
+                     (i == (int)n - 1) ? "" : ",", (unsigned)e.time, (unsigned)e.type, (unsigned)e.id,
+                     (unsigned)e.arg);
+    }
+
+    // Send what we have when the entry and the closing "]}" would not fit any more
+    if (used + len + 3 > bufferLenMax)
     {
       httpd_resp_send_chunk(req, buffer, used);
       used = 0;
     }
+    memcpy(&buffer[used], entry, len);
+    used += len;
   }
 
   used += snprintf(&buffer[used], bufferLenMax - used, "]}");
