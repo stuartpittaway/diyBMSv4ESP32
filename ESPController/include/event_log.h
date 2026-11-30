@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <limits.h>
 #include <esp_http_server.h>
 
 // A small log of state changes (not values sampled on a timer): which rule triggered or
@@ -39,7 +40,10 @@ enum class RuleChangeReason : uint8_t
   Reset = 2
 };
 
-// 12 bytes
+// Stored in EventEntry.measured when there is no measured value (e.g. emergency stop, BMS error)
+static constexpr int32_t EVENT_NO_MEASUREMENT = INT32_MIN;
+
+// 16 bytes
 struct EventEntry
 {
   // Seconds since 1970 (UTC) as reported by the controller clock at the time.  Not corrected
@@ -53,6 +57,9 @@ struct EventEntry
   uint8_t reserved;
   // Rules: the threshold (trigger value when triggered, hysteresis value when cleared)
   int32_t value;
+  // Rules: the measured value that crossed the threshold (same unit as the threshold),
+  // EVENT_NO_MEASUREMENT if there is none
+  int32_t measured;
 };
 
 class EventLog
@@ -65,7 +72,7 @@ public:
   void Init();
 
   // Safe to call from any task, never blocks.  Ignored until Init() has been called.
-  void Add(EventType type, uint8_t id, uint8_t arg = 0, int32_t value = 0);
+  void Add(EventType type, uint8_t id, uint8_t arg = 0, int32_t value = 0, int32_t measured = EVENT_NO_MEASUREMENT);
 
   // Compare the active error (or warning) codes with the previous call and record each code
   // that appeared (ErrorSet/WarningSet) or went away (ErrorCleared/WarningCleared).

@@ -1874,7 +1874,9 @@ $(function () {
     function ruleChangeText(e, triggered) {
         if (e.a === 1) return " (no valid data)";
         if (e.a === 2) return " (rules reset)";
-        return triggered ? " (threshold " + e.v + ")" : " (hysteresis " + e.v + ")";
+        // e.m is the measured value, missing for rules without one (emergency stop, BMS error)
+        const measured = (e.m !== undefined) ? e.m + ", " : "";
+        return triggered ? " (" + measured + "threshold " + e.v + ")" : " (" + measured + "hysteresis " + e.v + ")";
     }
 
     function eventText(e) {

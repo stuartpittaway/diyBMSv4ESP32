@@ -75,7 +75,7 @@ void EventLog::Init()
   Add(EventType::ControllerStart, (uint8_t)reason, 0, (int32_t)starts);
 }
 
-void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value)
+void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value, int32_t measured)
 {
   if (!s_ready)
   {
@@ -91,6 +91,7 @@ void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value)
   e.arg = arg;
   e.reserved = 0;
   e.value = value;
+  e.measured = measured;
 
   portENTER_CRITICAL(&event_log_mux);
   s_log.entries[s_log.head] = e;
@@ -211,9 +212,15 @@ esp_err_t EventLog::GenerateJSON(httpd_req_t *req, char buffer[], int bufferLenM
   {
     const EventEntry &e = copy[i];
     used += snprintf(&buffer[used], bufferLenMax - used,
-                     "%s{\"t\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":%d,\"n\":\"%s\"}",
+                     "%s{\"t\":%u,\"ty\":%u,\"id\":%u,\"a\":%u,\"v\":%d,\"n\":\"%s\"",
                      (i == (int)n - 1) ? "" : ",",
                      (unsigned)e.time, (unsigned)e.type, (unsigned)e.id, (unsigned)e.arg, (int)e.value, EventName(e));
+    // Measured value, left out when there is none
+    if (e.measured != EVENT_NO_MEASUREMENT)
+    {
+      used += snprintf(&buffer[used], bufferLenMax - used, ",\"m\":%d", (int)e.measured);
+    }
+    used += snprintf(&buffer[used], bufferLenMax - used, "}");
 
     // Send what we have once there is not room for another entry
     if (used > bufferLenMax - 160)

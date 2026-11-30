@@ -82,7 +82,7 @@ private:
     void UpdateActiveRuleCount();
 
     /// @brief Apply a rule with hysteresis: switch ON when triggerCondition is true, OFF when resetCondition is true
-    void UpdateRule(Rule r, bool triggerCondition, bool resetCondition);
+    void UpdateRule(Rule r, bool triggerCondition, bool resetCondition, int32_t measured);
 
     /// @brief Calculate future time (specified in minutes)
     /// @param minutes number of minutes to delay for
@@ -159,7 +159,9 @@ public:
     /// @param r Rule to change
     /// @param value True = rule is active
     /// @param reason Why it changed, recorded in the event log
-    void setRuleStatus(Rule r, bool value, RuleChangeReason reason = RuleChangeReason::Threshold);
+    /// @param measured The value that crossed the threshold, recorded in the event log
+    void setRuleStatus(Rule r, bool value, RuleChangeReason reason = RuleChangeReason::Threshold,
+                       int32_t measured = EVENT_NO_MEASUREMENT);
 
     // True if at least 1 module has an external temp sensor fitted
     bool moduleHasExternalTempSensor;
