@@ -67,6 +67,14 @@ public:
   // Safe to call from any task, never blocks.  Ignored until Init() has been called.
   void Add(EventType type, uint8_t id, uint8_t arg = 0, int32_t value = 0);
 
+  // Compare the active error (or warning) codes with the previous call and record each code
+  // that appeared (ErrorSet/WarningSet) or went away (ErrorCleared/WarningCleared).
+  // Bit n of activeMask = code n is active.  The previous codes are kept with the log, so a
+  // restart does not record codes again that were already active before it.
+  // Only call from one task.
+  void RecordErrors(uint32_t activeMask);
+  void RecordWarnings(uint32_t activeMask);
+
   // Remove all events, a LogCleared entry is then added
   void Clear();
 

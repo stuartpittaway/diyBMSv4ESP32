@@ -25,6 +25,9 @@ struct EventLogData
   uint16_t count;
   // Counts up with every start, since the log was created
   uint32_t starts;
+  // Error and warning codes active at the last RecordErrors()/RecordWarnings(), bit n = code n
+  uint32_t errorMask;
+  uint32_t warningMask;
   EventEntry entries[EventLog::CAPACITY];
   // Over all of the above
   uint32_t crc;
@@ -98,6 +101,48 @@ void EventLog::Add(EventType type, uint8_t id, uint8_t arg, int32_t value)
   }
   s_log.crc = LogCrc();
   portEXIT_CRITICAL(&event_log_mux);
+}
+
+// Swap in the new mask and record each bit that changed.  Called on every rules run (every
+// 3 seconds), so the RTC data and its CRC are only written when the mask really changed.
+static void RecordMask(uint32_t &stored, uint32_t activeMask, EventType setType, EventType clearedType)
+{
+  // Only rules_task writes the masks, so reading without the lock is safe here
+  const uint32_t previous = stored;
+  if (previous == activeMask)
+  {
+    return;
+  }
+
+  portENTER_CRITICAL(&event_log_mux);
+  stored = activeMask;
+  s_log.crc = LogCrc();
+  portEXIT_CRITICAL(&event_log_mux);
+
+  const uint32_t changed = previous ^ activeMask;
+  for (uint8_t code = 0; code < 32; code++)
+  {
+    if (changed & (1UL << code))
+    {
+      eventlog.Add((activeMask & (1UL << code)) ? setType : clearedType, code);
+    }
+  }
+}
+
+void EventLog::RecordErrors(uint32_t activeMask)
+{
+  if (s_ready)
+  {
+    RecordMask(s_log.errorMask, activeMask, EventType::ErrorSet, EventType::ErrorCleared);
+  }
+}
+
+void EventLog::RecordWarnings(uint32_t activeMask)
+{
+  if (s_ready)
+  {
+    RecordMask(s_log.warningMask, activeMask, EventType::WarningSet, EventType::WarningCleared);
+  }
 }
 
 void EventLog::Clear()

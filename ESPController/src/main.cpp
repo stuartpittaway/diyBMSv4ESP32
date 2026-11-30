@@ -1180,33 +1180,34 @@ static void PublishRules()
 
 // Record errors and warnings appearing and going away in the event log.  Rule and charge mode
 // changes are recorded where they happen (Rules::setRuleStatus / setChargingMode), but the errors
-// and warnings are cleared and set again on every rules run, so compare with the previous run.
-// Only called from rules_task.
+// and warnings are cleared and set again on every rules run, so the event log compares them with
+// the previous run (kept across a restart).  Only called from rules_task.
 static void RecordErrorAndWarningEvents()
 {
-  static std::array<bool, 1 + MAXIMUM_InternalErrorCode> previousError{};
-  static std::array<bool, 1 + MAXIMUM_InternalWarningCode> previousWarning{};
+  static_assert(MAXIMUM_InternalErrorCode < 32, "error codes must fit in a 32 bit mask");
+  static_assert(MAXIMUM_InternalWarningCode < 32, "warning codes must fit in a 32 bit mask");
 
+  uint32_t errors = 0;
   // Index zero is "no error"/"no warning"
   for (uint8_t i = 1; i <= MAXIMUM_InternalErrorCode; i++)
   {
-    const bool now = rules_working.ErrorCodes.at(i) != InternalErrorCode::NoError;
-    if (now != previousError[i])
+    if (rules_working.ErrorCodes.at(i) != InternalErrorCode::NoError)
     {
-      previousError[i] = now;
-      eventlog.Add(now ? EventType::ErrorSet : EventType::ErrorCleared, i);
+      errors |= 1UL << i;
     }
   }
 
+  uint32_t warnings = 0;
   for (uint8_t i = 1; i <= MAXIMUM_InternalWarningCode; i++)
   {
-    const bool now = rules_working.WarningCodes.at(i) != InternalWarningCode::NoWarning;
-    if (now != previousWarning[i])
+    if (rules_working.WarningCodes.at(i) != InternalWarningCode::NoWarning)
     {
-      previousWarning[i] = now;
-      eventlog.Add(now ? EventType::WarningSet : EventType::WarningCleared, i);
+      warnings |= 1UL << i;
     }
   }
+
+  eventlog.RecordErrors(errors);
+  eventlog.RecordWarnings(warnings);
 }
 
 void ProcessRules()
