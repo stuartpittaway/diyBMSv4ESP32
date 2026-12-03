@@ -232,6 +232,11 @@ esp_err_t EventLog::GenerateJSON(httpd_req_t *req, char buffer[], int bufferLenM
     {
       used += snprintf(&buffer[used], bufferLenMax - used, ",\"m\":%d", (int)e.measured);
     }
+    // Relay: number of the rule that switched it, so the web page can show its own (translated) name
+    if (e.type == EventType::RelayChanged && e.cause != EVENT_NO_RULE)
+    {
+      used += snprintf(&buffer[used], bufferLenMax - used, ",\"c\":%u", (unsigned)e.cause);
+    }
     used += snprintf(&buffer[used], bufferLenMax - used, "}");
 
     // Send what we have once there is not room for another entry

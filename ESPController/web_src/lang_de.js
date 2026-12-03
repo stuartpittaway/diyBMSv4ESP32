@@ -313,3 +313,33 @@ $("#ota1").text("Neue Firmware auf den laufenden Controller laden. Vorher am bes
 $("#ota2").text("Laufende Firmware:");
 $("#ota3").text("Die Datei heißt normalerweise \"esp32-controller-firmware-over-the-air.bin\" (nicht das komplette Flash-Image). Schlägt die Übertragung oder die Prüfung fehl, bleibt die bisherige Firmware aktiv. Nach dem Neustart lädt die Seite von selbst neu.");
 $("#OtaUpload").text("Neue Firmware hochladen");
+
+// Event log (History page)
+$("#evTitle").text("Ereignisse");
+$("#evHelp").text("Regeln, Relais, Fehler, Warnungen und Wechsel des Lademodus, neueste zuerst. Die letzten 50 Einträge bleiben bei einem Neustart oder Absturz des Controllers erhalten, gehen aber verloren, wenn die Stromversorgung unterbrochen wird.");
+$("#clearevents").text("Ereignisprotokoll löschen").attr("title", "Ereignisprotokoll löschen");
+$("#evt1").text("Datum/Uhrzeit");
+$("#evt2").text("Ereignis");
+var eventTexts = {
+    rule: "Regel:", triggered: "ausgelöst", cleared: "zurückgesetzt",
+    threshold: "Schwelle", hysteresis: "Hysterese",
+    timerStart: "Beginn", timerEnd: "Ende",
+    noValidData: "keine gültigen Messwerte", rulesReset: "Regeln zurückgesetzt",
+    relay: "Relais", on: "ein", off: "aus", pulsed: "Impuls",
+    byRule: "durch Regel:", defaultState: "Grundstellung, keine Regel aktiv",
+    error: "Fehler:", errorCleared: "Fehler behoben:",
+    warning: "Warnung:", warningCleared: "Warnung behoben:",
+    chargeMode: "Lademodus", to: "nach",
+    logCleared: "Ereignisprotokoll gelöscht",
+    controllerStart: "Controller-Start", resetReason: "Grund:",
+    start: "Start", confirmClear: "Ereignisprotokoll löschen?",
+    chargeModes: ['Standard', 'Absorption', 'Erhaltung', 'Dynamisch', 'Gestoppt'],
+    resetReasons: ['unbekannt', 'Einschalten', 'externer Pin', 'Software-Neustart (z.B. OTA)', 'Absturz (Panic)',
+        'Interrupt-Watchdog', 'Task-Watchdog', 'anderer Watchdog', 'Deep Sleep', 'Unterspannung (Brownout)', 'SDIO'],
+    errors: ['', 'Kommunikationsfehler', 'Modulanzahl stimmt nicht', 'zu viele Module',
+        'Warten auf Antwort der Module', 'Modul mit 0 Volt', 'Controller hat zu wenig Speicher', 'Not-Aus'],
+    warnings: ['', 'Bypass-Spannung der Module weicht von der globalen Einstellung ab',
+        'Bypass-Temperatur der Module weicht von der globalen Einstellung ab', 'Module haben unterschiedliche Firmware',
+        'Module haben unterschiedliche Hardware', 'Logging aktiv, aber keine SD-Karte', 'AVR-Programmiermodus aktiv',
+        'Laden verhindert', 'Entladen verhindert', 'externer Zelltemperaturfühler fehlt']
+};
