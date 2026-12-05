@@ -138,6 +138,8 @@ static const char rs485databits_NVSKEY[] = "485databits";
 static const char rs485parity_NVSKEY[] = "485parity";
 static const char rs485stopbits_NVSKEY[] = "485stopbits";
 static const char protocol_NVSKEY[] = "protocol";
+// Key used by older firmware for the same setting, only read (migration)
+static const char canbusprotocol_NVSKEY[] = "canbusprotocol";
 static const char canbusinverter_NVSKEY[] = "canbusinverter";
 static const char canbusbaud_NVSKEY[] = "canbusbaud";
 static const char canbus_equipment_addr_NVSKEY[] = "canbusequip";
@@ -622,7 +624,12 @@ void LoadConfiguration(diybms_eeprom_settings *settings)
         MACRO_NVSREAD_UINT8(rs485databits)
         MACRO_NVSREAD_UINT8(rs485parity)
         MACRO_NVSREAD_UINT8(rs485stopbits)
-        MACRO_NVSREAD_UINT8(protocol)
+        // Older firmware stored the protocol under the key "canbusprotocol" (same values), so
+        // migrate it when the new key does not exist yet.  It is saved under the new key next time.
+        if (!getSetting(nvs_handle, protocol_NVSKEY, (uint8_t *)&settings->protocol))
+        {
+            getSetting(nvs_handle, canbusprotocol_NVSKEY, (uint8_t *)&settings->protocol);
+        }
         MACRO_NVSREAD_UINT8(canbusinverter)
         MACRO_NVSREAD(canbusbaud)
 
