@@ -1075,6 +1075,13 @@ esp_err_t content_handler_monitor2(httpd_req_t *req)
 
     bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"(,"nomremainkwh":%.2f)", NominalRemainingKwh(mysettings, currentMonitor.stateofcharge));
 
+    // Onboard current monitor only: time of the last full charge (0 = clock was not set) and the most mAh used since then
+    if (mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL && currentmon_internal.full_charge_known())
+    {
+      bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"(,"lastfull":%u,"maxusedmah":%u)",
+                             currentmon_internal.last_full_charge_time(), currentmon_internal.max_milliamphour_used_since_full());
+    }
+
     bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "}");
   }
   else

@@ -12,7 +12,10 @@ static constexpr const char *const TAG = "diybms-mqtt";
 
 #include "mqtt.h"
 #include "string_utils.h"
+#include "CurrentMonitorINA229.h"
 #include <string>
+
+extern CurrentMonitorINA229 currentmon_internal;
 
 bool mqttClient_connected = false;
 esp_mqtt_client_handle_t mqtt_client = nullptr;
@@ -338,6 +341,14 @@ void MQTTCurrentMonitoring(const currentmonitoring_struct *currentMonitor)
         if (mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_MODBUS || mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL)
         {
             status.append(",\"mAhIn\":").append(std::to_string(currentMonitor->modbus.milliamphour_in)).append(",\"mAhOut\":").append(std::to_string(currentMonitor->modbus.milliamphour_out)).append(",\"DailymAhIn\":").append(std::to_string(currentMonitor->modbus.daily_milliamphour_in)).append(",\"DailymAhOut\":").append(std::to_string(currentMonitor->modbus.daily_milliamphour_out)).append(",\"temperature\":").append(std::to_string(currentMonitor->modbus.temperature)).append(",\"relayState\":").append(std::to_string(currentMonitor->RelayState ? 1 : 0)).append(",\"soc\":").append(float_to_string(currentMonitor->stateofcharge)).append(",\"nomremainkwh\":").append(float_to_string(NominalRemainingKwh(mysettings, currentMonitor->stateofcharge)));
+        }
+
+        // Onboard current monitor only: time of the last full charge (seconds since 1970, 0 = clock was not
+        // set at the time) and the most mAh taken out of the battery since then
+        if (mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL && currentmon_internal.full_charge_known())
+        {
+            status.append(",\"lastFullCharge\":").append(std::to_string(currentmon_internal.last_full_charge_time()))
+                .append(",\"maxUsedmAhSinceFull\":").append(std::to_string(currentmon_internal.max_milliamphour_used_since_full()));
         }
     }
     status.append("}");
