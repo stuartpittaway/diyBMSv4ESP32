@@ -14,7 +14,7 @@
 /* Blue slate (default) - dark slate surfaces, blue accent */
 :root{
   color-scheme:dark;
-  --font-ui:"Noticia Text",system-ui,-apple-system,"Segoe UI",Roboto,Arial,Helvetica,sans-serif;
+  --font-ui:"Google Sans",system-ui,-apple-system,"Segoe UI",Roboto,Arial,Helvetica,sans-serif;
   --font-mono:'Reddit Mono',ui-monospace,Consolas,monospace;
 
   --bg:#10151c;

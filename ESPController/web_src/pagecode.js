@@ -1077,10 +1077,9 @@ function updateChart(jsondata) {
     var bankNumber = 0;
     let cellsInBank = 0;
 
-    // One colour for each bank, cycling through the --chart-bank-1..8 theme tokens.
-    // Neighbouring banks use clearly different hues so they can be told apart.
-    const bankPalette = [];
-    for (let i = 1; i <= 8; i++) { bankPalette.push(themeToken('chart-bank-' + i)); }
+    // Banks alternate between two colours (--chart-bank-1 and --chart-bank-4 theme tokens),
+    // so neighbouring banks can be told apart: bank 0 = first, bank 1 = second, bank 2 = first...
+    const bankPalette = [themeToken('chart-bank-1'), themeToken('chart-bank-4')];
     // The per bank view has a heading on each chart, so there all the bars share one colour
     const banksOn = graphBanks && graphMode !== '3d';
     const colours = [];
