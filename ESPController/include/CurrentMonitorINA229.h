@@ -230,6 +230,21 @@ public:
     float calc_charge_efficiency_factor()  const{ return registers.charge_efficiency_factor; }
     float calc_state_of_charge()  const{ return SOC / 100.0F; }
 
+    /// @brief True once a full charge has been seen (the SoC was reset to 100%)
+    bool full_charge_known() const { return fullChargeKnown; }
+    /// @brief Time of the last full charge, seconds since 1970 (UTC), 0 = the clock was not set at the time.
+    /// Kept up to date while the battery stays fully charged (tail current period).
+    uint32_t last_full_charge_time() const { return lastFullChargeTime; }
+    /// @brief Largest net amount of charge (mAh) taken out of the battery since the last full charge
+    uint32_t max_milliamphour_used_since_full() const { return maxUsedSinceFull; }
+    /// @brief Restore the values saved to flash
+    void SetFullChargeInfo(uint32_t time, uint32_t maxUsed)
+    {
+        fullChargeKnown = true;
+        lastFullChargeTime = time;
+        maxUsedSinceFull = maxUsed;
+    }
+
     float calc_voltage()  const{ return voltage; }
     float calc_current()  const{ return current; }
     float calc_power()  const{ return power; }
@@ -352,6 +367,11 @@ private:
     const float CoulombsToMilliAmpHours = 1.0F / 3.6F;
 
     uint8_t max_soc_reset_counter = 0;
+
+    bool fullChargeKnown = false;
+    uint32_t lastFullChargeTime = 0;
+    uint32_t maxUsedSinceFull = 0;
+    uint32_t MilliAmpHourUsedSinceFull() const;
     int64_t soc_reset_time;
     int32_t last_charge_coulombs = 0;
 

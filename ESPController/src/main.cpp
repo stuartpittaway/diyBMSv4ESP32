@@ -4187,6 +4187,14 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
         currentmon_internal.SetSOCByMilliAmpCounter(in, out);
       }
 
+      // Time of the last full charge and the most mAh used since then (only saved once a full charge has been seen)
+      uint32_t lastFullCharge;
+      uint32_t maxUsed;
+      if (GetFullChargeInfo(&lastFullCharge, &maxUsed))
+      {
+        currentmon_internal.SetFullChargeInfo(lastFullCharge, maxUsed);
+      }
+
       currentmon_internal.TakeReadings();
 
       CalculateStateOfHealth(&mysettings);
@@ -4512,7 +4520,9 @@ void loop()
     if (flash_write_soc_timer > 10 && currentmon_internal.calc_state_of_charge() > 1.0F && mysettings.currentMonitoringEnabled && mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL)
     {
       flash_write_soc_timer = 0;
-      SaveStateOfCharge(currentmon_internal.raw_milliamphour_in(), currentmon_internal.raw_milliamphour_out());
+      SaveStateOfCharge(currentmon_internal.raw_milliamphour_in(), currentmon_internal.raw_milliamphour_out(),
+                        currentmon_internal.full_charge_known(), currentmon_internal.last_full_charge_time(),
+                        currentmon_internal.max_milliamphour_used_since_full());
     }
   }
 }

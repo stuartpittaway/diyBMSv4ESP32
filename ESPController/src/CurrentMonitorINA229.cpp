@@ -325,6 +325,18 @@ void CurrentMonitorINA229::TakeReadings()
     CalculateAmpHourCounts();
 }
 
+// Net charge (mAh) taken out of the battery since it was last fully charged, from the Amp hour counters.
+// At a full charge SetSOC(10000) sets the counters so that (in x efficiency) - out = battery capacity,
+// so what has left the battery since then is the capacity less the current (in x efficiency) - out.
+// Unlike the SoC this is not limited to 0..100%, and it does not depend on the capacity setting other
+// than as the starting point (change the capacity and this is wrong until the next full charge).
+uint32_t CurrentMonitorINA229::MilliAmpHourUsedSinceFull() const
+{
+    const float milliamphour_in_scaled = ((float)milliamphour_in / 100.0F) * registers.charge_efficiency_factor;
+    const float used = 1000.0F * (float)registers.batterycapacity_amphour - (milliamphour_in_scaled - (float)milliamphour_out);
+    return used > 0 ? (uint32_t)(used + 0.5F) : 0;
+}
+
 uint16_t CurrentMonitorINA229::CalculateSOC() const
 {
     float milliamphour_in_scaled = ((float)milliamphour_in / 100.0F) * registers.charge_efficiency_factor;
@@ -419,12 +431,30 @@ void CurrentMonitorINA229::CalculateAmpHourCounts()
             ResetChargeEnergyRegisters();
             last_charge_coulombs = 0;
             SetSOC(10000);
+
+            // This repeats on every reading for as long as the battery stays fully charged (absorb), so the
+            // time keeps moving on until the charge tails off, or the battery starts to discharge.
+            time_t now;
+            time(&now);
+            // Before the clock is set (NTP) the time is around 1970, store zero = unknown
+            lastFullChargeTime = (now >= 1577836800) ? (uint32_t)now : 0;
+            fullChargeKnown = true;
+            maxUsedSinceFull = 0;
         }
     }
     else
     {
         // Voltage or current is out side of monitoring limits, so set timer to now + 3 minutes
         soc_reset_time = esp_timer_get_time() + (3 * 60000000L);
+    }
+
+    if (fullChargeKnown)
+    {
+        const uint32_t used = MilliAmpHourUsedSinceFull();
+        if (used > maxUsedSinceFull)
+        {
+            maxUsedSinceFull = used;
+        }
     }
 }
 

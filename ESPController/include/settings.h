@@ -44,6 +44,7 @@ void writeSetting(nvs_handle_t handle, const char *key, const char *value);
 void writeSettingBlob(nvs_handle_t handle, const char *key, const void *value, size_t length);
 
 bool GetStateOfCharge(uint32_t *in,uint32_t *out);
-void SaveStateOfCharge(uint32_t,uint32_t);
+bool GetFullChargeInfo(uint32_t *lastFullChargeTime, uint32_t *maxUsedMilliAmpHour);
+void SaveStateOfCharge(uint32_t in, uint32_t out, bool fullChargeKnown, uint32_t lastFullChargeTime, uint32_t maxUsedMilliAmpHour);
 
 #endif

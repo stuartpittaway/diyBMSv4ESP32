@@ -212,6 +212,9 @@ static const char soh_eol_capacity_NVSKEY[] = "soh_eol_cap";
 
 static const char soc_milliamphour_out_NVSKEY[] = "soc_mah_out";
 static const char soc_milliamphour_in_NVSKEY[] = "soc_mah_in";
+// Time of the last full charge (seconds since 1970) and the most mAh used since then
+static const char lastfullcharge_NVSKEY[] = "lastfullchg";
+static const char maxusedsincefull_NVSKEY[] = "maxusedmah";
 
 #define MACRO_NVSWRITE(VARNAME) writeSetting(nvs_handle, VARNAME##_NVSKEY, settings->VARNAME);
 #define MACRO_NVSWRITE_UINT8(VARNAME) writeSetting(nvs_handle, VARNAME##_NVSKEY, (uint8_t)settings->VARNAME);
@@ -398,10 +401,30 @@ bool GetStateOfCharge(uint32_t *in, uint32_t *out)
     return false;
 }
 
+/// @brief Reads the time of the last full charge and the most mAh used since then (saved with the state of charge)
+/// @return false if they have not been saved yet
+bool GetFullChargeInfo(uint32_t *lastFullChargeTime, uint32_t *maxUsedMilliAmpHour)
+{
+    const char *partname = "diybms-ctrl";
+    nvs_handle_t nvs_handle;
+    if (nvs_open(partname, NVS_READONLY, &nvs_handle) != ESP_OK)
+    {
+        return false;
+    }
+
+    auto ret1 = getSetting(nvs_handle, lastfullcharge_NVSKEY, lastFullChargeTime);
+    auto ret2 = getSetting(nvs_handle, maxusedsincefull_NVSKEY, maxUsedMilliAmpHour);
+    nvs_close(nvs_handle);
+    return ret1 && ret2;
+}
+
 /// @brief Stores the milliamp current values to allow restore of state of charge on power up
 /// @param in milliamp hours in
 /// @param out milliamp hours out
-void SaveStateOfCharge(uint32_t in, uint32_t out)
+/// @param fullChargeKnown true if a full charge has been seen, the values below are then saved as well
+/// @param lastFullChargeTime time of the last full charge, seconds since 1970 (0 = unknown)
+/// @param maxUsedMilliAmpHour most mAh taken out of the battery since the last full charge
+void SaveStateOfCharge(uint32_t in, uint32_t out, bool fullChargeKnown, uint32_t lastFullChargeTime, uint32_t maxUsedMilliAmpHour)
 {
     const char *partname = "diybms-ctrl";
     ESP_LOGI(TAG, "Write SoC to flash in=%u out=%u", in, out);
@@ -417,6 +440,11 @@ void SaveStateOfCharge(uint32_t in, uint32_t out)
         // Save settings
         writeSetting(nvs_handle, soc_milliamphour_in_NVSKEY, in);
         writeSetting(nvs_handle, soc_milliamphour_out_NVSKEY, out);
+        if (fullChargeKnown)
+        {
+            writeSetting(nvs_handle, lastfullcharge_NVSKEY, lastFullChargeTime);
+            writeSetting(nvs_handle, maxusedsincefull_NVSKEY, maxUsedMilliAmpHour);
+        }
 
         ESP_ERROR_CHECK(nvs_commit(nvs_handle));
         nvs_close(nvs_handle);
