@@ -49,7 +49,8 @@ static RTC_NOINIT_ATTR EventLogData s_log;
 // Set by Init(), ordinary RAM so it is false at every start
 static bool s_ready = false;
 
-// Protects the ring buffer.  Only ever held for a few instructions (one entry in, or one copy out)
+// Protects the ring buffer.  Held for one entry in (including a CRC over the whole log, about 1.2 KB)
+// or one copy out, so keep it short and do not call Add() from a hot path or an ISR
 static portMUX_TYPE event_log_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static uint32_t LogCrc()

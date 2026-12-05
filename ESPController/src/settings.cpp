@@ -45,6 +45,8 @@ static const char influxdb_orgid_JSONKEY[] = "org";
 static const char influxdb_serverurl_JSONKEY[] = "url";
 static const char influxdb_loggingFreqSeconds_JSONKEY[] = "logfreq";
 static const char protocol_JSONKEY[] = "protocol";
+// Key used by older firmware, still accepted when restoring a backup
+static const char canbusprotocol_JSONKEY[] = "canbusprotocol";
 static const char canbusinverter_JSONKEY[] = "canbusinverter";
 static const char canbusbaud_JSONKEY[] = "canbusbaud";
 static const char canbus_equipment_addr_JSONKEY[] = "canbusequip";
@@ -1253,93 +1255,97 @@ static void copyJsonString(char *dest, size_t destSize, JsonVariantConst value)
 // helpers for JSONToSettings to keep complexity low
 static void applyBasicSettings(const JsonObject &root, diybms_eeprom_settings *settings)
 {
-    settings->totalNumberOfBanks = root[totalNumberOfBanks_JSONKEY];
-    settings->totalNumberOfSeriesModules = root[totalNumberOfSeriesModules_JSONKEY];
-    settings->baudRate = root[baudRate_JSONKEY];
-    settings->interpacketgap = root[interpacketgap_JSONKEY];
+    settings->totalNumberOfBanks = root[totalNumberOfBanks_JSONKEY] | settings->totalNumberOfBanks;
+    settings->totalNumberOfSeriesModules = root[totalNumberOfSeriesModules_JSONKEY] | settings->totalNumberOfSeriesModules;
+    settings->baudRate = root[baudRate_JSONKEY] | settings->baudRate;
+    settings->interpacketgap = root[interpacketgap_JSONKEY] | settings->interpacketgap;
 
-    settings->graph_voltagehigh = root[graph_voltagehigh_JSONKEY];
-    settings->graph_voltagelow = root[graph_voltagelow_JSONKEY];
+    settings->graph_voltagehigh = root[graph_voltagehigh_JSONKEY] | settings->graph_voltagehigh;
+    settings->graph_voltagelow = root[graph_voltagelow_JSONKEY] | settings->graph_voltagelow;
     // Older backups do not have this key, so keep the default
     settings->tft_sleep_seconds = root[tft_sleep_seconds_JSONKEY] | settings->tft_sleep_seconds;
     settings->graph_labels = root[graph_labels_JSONKEY] | settings->graph_labels;
 
-    settings->BypassOverTempShutdown = root[BypassOverTempShutdown_JSONKEY];
-    settings->BypassThresholdmV = root[BypassThresholdmV_JSONKEY];
+    settings->BypassOverTempShutdown = root[BypassOverTempShutdown_JSONKEY] | settings->BypassOverTempShutdown;
+    settings->BypassThresholdmV = root[BypassThresholdmV_JSONKEY] | settings->BypassThresholdmV;
 
-    settings->timeZone = root[timeZone_JSONKEY];
-    settings->minutesTimeZone = root[minutesTimeZone_JSONKEY];
-    settings->daylight = root[daylight_JSONKEY];
+    settings->timeZone = root[timeZone_JSONKEY] | settings->timeZone;
+    settings->minutesTimeZone = root[minutesTimeZone_JSONKEY] | settings->minutesTimeZone;
+    settings->daylight = root[daylight_JSONKEY] | settings->daylight;
     copyJsonString(settings->ntpServer, sizeof(settings->ntpServer), root[ntpServer_JSONKEY]);
 
-    settings->loggingEnabled = root[loggingEnabled_JSONKEY];
-    settings->loggingFrequencySeconds = root[loggingFrequencySeconds_JSONKEY];
+    settings->loggingEnabled = root[loggingEnabled_JSONKEY] | settings->loggingEnabled;
+    settings->loggingFrequencySeconds = root[loggingFrequencySeconds_JSONKEY] | settings->loggingFrequencySeconds;
 
-    settings->currentMonitoringEnabled = root[currentMonitoringEnabled_JSONKEY];
-    settings->currentMonitoringModBusAddress = root[currentMonitoringModBusAddress_JSONKEY];
+    settings->currentMonitoringEnabled = root[currentMonitoringEnabled_JSONKEY] | settings->currentMonitoringEnabled;
+    settings->currentMonitoringModBusAddress = root[currentMonitoringModBusAddress_JSONKEY] | settings->currentMonitoringModBusAddress;
 
-    settings->currentMonitoringDevice = (CurrentMonitorDevice)(uint8_t)root[currentMonitoringDevice_JSONKEY];
-    settings->currentMonitoring_shuntmv = root[currentMonitoring_shuntmv_JSONKEY];
-    settings->currentMonitoring_shuntmaxcur = root[currentMonitoring_shuntmaxcur_JSONKEY];
-    settings->currentMonitoring_batterycapacity = root[currentMonitoring_batterycapacity_JSONKEY];
-    settings->currentMonitoring_fullchargevolt = root[currentMonitoring_fullchargevolt_JSONKEY];
-    settings->currentMonitoring_tailcurrent = root[currentMonitoring_tailcurrent_JSONKEY];
-    settings->currentMonitoring_chargeefficiency = root[currentMonitoring_chargeefficiency_JSONKEY];
-    settings->currentMonitoring_shuntcal = root[currentMonitoring_shuntcal_JSONKEY];
-    settings->currentMonitoring_temperaturelimit = root[currentMonitoring_temperaturelimit_JSONKEY];
-    settings->currentMonitoring_overvoltagelimit = root[currentMonitoring_overvoltagelimit_JSONKEY];
-    settings->currentMonitoring_undervoltagelimit = root[currentMonitoring_undervoltagelimit_JSONKEY];
-    settings->currentMonitoring_overcurrentlimit = root[currentMonitoring_overcurrentlimit_JSONKEY];
-    settings->currentMonitoring_undercurrentlimit = root[currentMonitoring_undercurrentlimit_JSONKEY];
-    settings->currentMonitoring_overpowerlimit = root[currentMonitoring_overpowerlimit_JSONKEY];
-    settings->currentMonitoring_shunttempcoefficient = root[currentMonitoring_shunttempcoefficient_JSONKEY];
-    settings->currentMonitoring_tempcompenabled = root[currentMonitoring_tempcompenabled_JSONKEY];
+    settings->currentMonitoringDevice = (CurrentMonitorDevice)(root[currentMonitoringDevice_JSONKEY] | (uint8_t)settings->currentMonitoringDevice);
+    settings->currentMonitoring_shuntmv = root[currentMonitoring_shuntmv_JSONKEY] | settings->currentMonitoring_shuntmv;
+    settings->currentMonitoring_shuntmaxcur = root[currentMonitoring_shuntmaxcur_JSONKEY] | settings->currentMonitoring_shuntmaxcur;
+    settings->currentMonitoring_batterycapacity = root[currentMonitoring_batterycapacity_JSONKEY] | settings->currentMonitoring_batterycapacity;
+    settings->currentMonitoring_fullchargevolt = root[currentMonitoring_fullchargevolt_JSONKEY] | settings->currentMonitoring_fullchargevolt;
+    settings->currentMonitoring_tailcurrent = root[currentMonitoring_tailcurrent_JSONKEY] | settings->currentMonitoring_tailcurrent;
+    settings->currentMonitoring_chargeefficiency = root[currentMonitoring_chargeefficiency_JSONKEY] | settings->currentMonitoring_chargeefficiency;
+    settings->currentMonitoring_shuntcal = root[currentMonitoring_shuntcal_JSONKEY] | settings->currentMonitoring_shuntcal;
+    settings->currentMonitoring_temperaturelimit = root[currentMonitoring_temperaturelimit_JSONKEY] | settings->currentMonitoring_temperaturelimit;
+    settings->currentMonitoring_overvoltagelimit = root[currentMonitoring_overvoltagelimit_JSONKEY] | settings->currentMonitoring_overvoltagelimit;
+    settings->currentMonitoring_undervoltagelimit = root[currentMonitoring_undervoltagelimit_JSONKEY] | settings->currentMonitoring_undervoltagelimit;
+    settings->currentMonitoring_overcurrentlimit = root[currentMonitoring_overcurrentlimit_JSONKEY] | settings->currentMonitoring_overcurrentlimit;
+    settings->currentMonitoring_undercurrentlimit = root[currentMonitoring_undercurrentlimit_JSONKEY] | settings->currentMonitoring_undercurrentlimit;
+    settings->currentMonitoring_overpowerlimit = root[currentMonitoring_overpowerlimit_JSONKEY] | settings->currentMonitoring_overpowerlimit;
+    settings->currentMonitoring_shunttempcoefficient = root[currentMonitoring_shunttempcoefficient_JSONKEY] | settings->currentMonitoring_shunttempcoefficient;
+    settings->currentMonitoring_tempcompenabled = root[currentMonitoring_tempcompenabled_JSONKEY] | settings->currentMonitoring_tempcompenabled;
 
-    settings->rs485baudrate = root[rs485baudrate_JSONKEY];
-    settings->rs485databits = root[rs485databits_JSONKEY];
-    settings->rs485parity = root[rs485parity_JSONKEY];
-    settings->rs485stopbits = root[rs485stopbits_JSONKEY];
+    settings->rs485baudrate = root[rs485baudrate_JSONKEY] | settings->rs485baudrate;
+    settings->rs485databits = (uart_word_length_t)(root[rs485databits_JSONKEY] | (int)settings->rs485databits);
+    settings->rs485parity = (uart_parity_t)(root[rs485parity_JSONKEY] | (int)settings->rs485parity);
+    settings->rs485stopbits = (uart_stop_bits_t)(root[rs485stopbits_JSONKEY] | (int)settings->rs485stopbits);
 
     copyJsonString(settings->language, sizeof(settings->language), root[language_JSONKEY]);
     copyJsonString(settings->friendly_name, sizeof(settings->friendly_name), root[friendly_name_JSONKEY]);
 
-    settings->protocol = (ProtocolEmulation)root[protocol_JSONKEY];
-    settings->canbusinverter = (CanBusInverter)root[canbusinverter_JSONKEY];
-    settings->canbusbaud = root[canbusbaud_JSONKEY];
-    settings->canbus_equipment_addr = root[canbus_equipment_addr_JSONKEY];
-    settings->nominalbatcap = root[nominalbatcap_JSONKEY];
+    // Older backups used the key "canbusprotocol"
+    {
+        const uint8_t legacyProtocol = root[canbusprotocol_JSONKEY] | (uint8_t)settings->protocol;
+        settings->protocol = (ProtocolEmulation)(root[protocol_JSONKEY] | legacyProtocol);
+    }
+    settings->canbusinverter = (CanBusInverter)(root[canbusinverter_JSONKEY] | (uint8_t)settings->canbusinverter);
+    settings->canbusbaud = root[canbusbaud_JSONKEY] | settings->canbusbaud;
+    settings->canbus_equipment_addr = root[canbus_equipment_addr_JSONKEY] | settings->canbus_equipment_addr;
+    settings->nominalbatcap = root[nominalbatcap_JSONKEY] | settings->nominalbatcap;
     settings->nominalcellmv = root[nominalcellmv_JSONKEY] | 3200;
-    settings->chargevolt = root[chargevolt_JSONKEY];
-    settings->chargecurrent = root[chargecurrent_JSONKEY];
-    settings->dischargecurrent = root[dischargecurrent_JSONKEY];
-    settings->dischargevolt = root[dischargevolt_JSONKEY];
-    settings->chargetemplow = root[chargetemplow_JSONKEY];
-    settings->chargetemphigh = root[chargetemphigh_JSONKEY];
-    settings->dischargetemplow = root[dischargetemplow_JSONKEY];
-    settings->dischargetemphigh = root[dischargetemphigh_JSONKEY];
-    settings->stopchargebalance = root[stopchargebalance_JSONKEY];
-    settings->socoverride = root[socoverride_JSONKEY];
-    settings->socforcelow = root[socforcelow_JSONKEY];
-    settings->dynamiccharge = root[dynamiccharge_JSONKEY];
-    settings->preventdischarge = root[preventdischarge_JSONKEY];
-    settings->preventcharging = root[preventcharging_JSONKEY];
-    settings->cellminmv = root[cellminmv_JSONKEY];
-    settings->cellmaxmv = root[cellmaxmv_JSONKEY];
-    settings->kneemv = root[kneemv_JSONKEY];
-    settings->cellmaxspikemv = root[cellmaxspikemv_JSONKEY];
-    settings->sensitivity = root[sensitivity_JSONKEY];
-    settings->current_value1 = root[current_value1_JSONKEY];
-    settings->current_value2 = root[current_value2_JSONKEY];
+    settings->chargevolt = root[chargevolt_JSONKEY] | settings->chargevolt;
+    settings->chargecurrent = root[chargecurrent_JSONKEY] | settings->chargecurrent;
+    settings->dischargecurrent = root[dischargecurrent_JSONKEY] | settings->dischargecurrent;
+    settings->dischargevolt = root[dischargevolt_JSONKEY] | settings->dischargevolt;
+    settings->chargetemplow = root[chargetemplow_JSONKEY] | settings->chargetemplow;
+    settings->chargetemphigh = root[chargetemphigh_JSONKEY] | settings->chargetemphigh;
+    settings->dischargetemplow = root[dischargetemplow_JSONKEY] | settings->dischargetemplow;
+    settings->dischargetemphigh = root[dischargetemphigh_JSONKEY] | settings->dischargetemphigh;
+    settings->stopchargebalance = root[stopchargebalance_JSONKEY] | settings->stopchargebalance;
+    settings->socoverride = root[socoverride_JSONKEY] | settings->socoverride;
+    settings->socforcelow = root[socforcelow_JSONKEY] | settings->socforcelow;
+    settings->dynamiccharge = root[dynamiccharge_JSONKEY] | settings->dynamiccharge;
+    settings->preventdischarge = root[preventdischarge_JSONKEY] | settings->preventdischarge;
+    settings->preventcharging = root[preventcharging_JSONKEY] | settings->preventcharging;
+    settings->cellminmv = root[cellminmv_JSONKEY] | settings->cellminmv;
+    settings->cellmaxmv = root[cellmaxmv_JSONKEY] | settings->cellmaxmv;
+    settings->kneemv = root[kneemv_JSONKEY] | settings->kneemv;
+    settings->cellmaxspikemv = root[cellmaxspikemv_JSONKEY] | settings->cellmaxspikemv;
+    settings->sensitivity = root[sensitivity_JSONKEY] | settings->sensitivity;
+    settings->current_value1 = root[current_value1_JSONKEY] | settings->current_value1;
+    settings->current_value2 = root[current_value2_JSONKEY] | settings->current_value2;
 
-    settings->absorptiontimer = root[absorptiontimer_JSONKEY];
-    settings->floatvoltage = root[floatvoltage_JSONKEY];
-    settings->floatvoltagetimer = root[floatvoltagetimer_JSONKEY];
-    settings->stateofchargeresumevalue = root[stateofchargeresumevalue_JSONKEY];
+    settings->absorptiontimer = root[absorptiontimer_JSONKEY] | settings->absorptiontimer;
+    settings->floatvoltage = root[floatvoltage_JSONKEY] | settings->floatvoltage;
+    settings->floatvoltagetimer = root[floatvoltagetimer_JSONKEY] | settings->floatvoltagetimer;
+    settings->stateofchargeresumevalue = root[stateofchargeresumevalue_JSONKEY] | settings->stateofchargeresumevalue;
 
-    settings->soh_total_milliamphour_out = root[soh_total_milliamphour_out_JSONKEY];
-    settings->soh_total_milliamphour_in = root[soh_total_milliamphour_in_JSONKEY];
-    settings->soh_lifetime_battery_cycles = root[soh_lifetime_battery_cycles_JSONKEY];
-    settings->soh_eol_capacity = root[soh_eol_capacity_JSONKEY];
+    settings->soh_total_milliamphour_out = root[soh_total_milliamphour_out_JSONKEY] | settings->soh_total_milliamphour_out;
+    settings->soh_total_milliamphour_in = root[soh_total_milliamphour_in_JSONKEY] | settings->soh_total_milliamphour_in;
+    settings->soh_lifetime_battery_cycles = root[soh_lifetime_battery_cycles_JSONKEY] | settings->soh_lifetime_battery_cycles;
+    settings->soh_eol_capacity = root[soh_eol_capacity_JSONKEY] | settings->soh_eol_capacity;
 
     copyJsonString(settings->homeassist_apikey, sizeof(settings->homeassist_apikey), root[homeassist_apikey_JSONKEY]);
 }
