@@ -1863,22 +1863,105 @@ $(function () {
     });
 
 
-    // Event log: rule/relay/error/warning/charge mode changes
-    const eventChargeModes = ['standard', 'absorb', 'floating', 'dynamic', 'stopped'];
+    // Event log: rule/relay/error/warning/charge mode changes.
+    // A language file can override any of these texts with "var eventTexts = { ... }"
+    function eventT() {
+        const en = {
+            rule: "Rule:", triggered: "triggered", cleared: "cleared",
+            threshold: "threshold", hysteresis: "hysteresis",
+            // Timer rules: the two values are a start and an end time
+            timerStart: "start", timerEnd: "end",
+            noValidData: "no valid data", rulesReset: "rules reset",
+            relay: "Relay", on: "on", off: "off", pulsed: "pulsed",
+            byRule: "by rule:", defaultState: "default state, no rule active",
+            error: "Error:", errorCleared: "Error cleared:",
+            warning: "Warning:", warningCleared: "Warning cleared:",
+            chargeMode: "Charge mode", to: "to",
+            logCleared: "Event log cleared",
+            controllerStart: "Controller start", resetReason: "reset reason:",
+            start: "Start", confirmClear: "Clear the event log?",
+            chargeModes: ['standard', 'absorb', 'floating', 'dynamic', 'stopped'],
+            // esp_reset_reason_t
+            resetReasons: ['unknown', 'power on', 'external pin', 'software restart (e.g. OTA)', 'crash (panic)',
+                'interrupt watchdog', 'task watchdog', 'other watchdog', 'deep sleep', 'brownout', 'SDIO'],
+            // InternalErrorCode, index 0 = no error
+            errors: ['', 'communications error', 'module count mismatch', 'too many modules',
+                'waiting for modules to reply', 'zero volt module', 'controller out of memory', 'emergency stop'],
+            // InternalWarningCode, index 0 = no warning
+            warnings: ['', 'module bypass voltage differs from global setting',
+                'module bypass temperature differs from global setting', 'modules have mixed code versions',
+                'modules have mixed board versions', 'logging enabled but no SD card', 'AVR programming mode enabled',
+                'charging prevented', 'discharging prevented', 'external cell temperature sensor missing']
+        };
+        return (typeof eventTexts !== 'undefined') ? $.extend({}, en, eventTexts) : en;
+    }
+
+    // Rule name as on the Rules page (already translated by the language file), without the unit.
+    // Falls back to the name from the controller.
+    function eventRuleName(id, fallback) {
+        const label = $("label[for='rule" + id + "value']").first().text().replace(/\s+/g, ' ').trim();
+        if (label === '') return fallback;
+        return label.replace(/\s*\((mV|A|Amps)\)$/, '').replace(/\s*°C$/, '');
+    }
+
+    function eventCodeName(list, id, fallback) {
+        return (list && list[id]) ? list[id] : fallback;
+    }
+
+    // Unit of each rule value, same order as "enum Rule" (and as the Rules page)
+    const eventRuleUnits = ['', '', ' A', ' mV', ' mV', ' °C', ' °C', ' °C', ' °C',
+        ' mV', ' mV', ' mV', ' mV', ' mV', 'time', 'time'];
+
+    function ruleValueText(rule, v) {
+        const unit = eventRuleUnits[rule];
+        if (unit === 'time') {
+            // Timer rules: minutes since midnight
+            return String(Math.floor(v / 60)).padStart(2, '0') + ":" + String(v % 60).padStart(2, '0');
+        }
+        return v + (unit || '');
+    }
+
+    // RuleChangeReason in e.a: 0 = threshold crossed, 1 = no valid data, 2 = all rules reset
+    function ruleChangeText(e, triggered, t) {
+        if (e.a === 1) return " (" + t.noValidData + ")";
+        if (e.a === 2) return " (" + t.rulesReset + ")";
+        // e.m is the measured value, missing for rules without one (emergency stop, BMS error)
+        const measured = (e.m !== undefined) ? ruleValueText(e.id, e.m) + ", " : "";
+        const isTimer = eventRuleUnits[e.id] === 'time';
+        const label = triggered ? (isTimer ? t.timerStart : t.threshold) : (isTimer ? t.timerEnd : t.hysteresis);
+        return " (" + measured + label + " " + ruleValueText(e.id, e.v) + ")";
+    }
 
     function eventText(e) {
+        const t = eventT();
         switch (e.ty) {
-            case 1: return e.n + " triggered (threshold " + e.v + ")";
-            case 2: return e.n + " cleared (hysteresis " + e.v + ")";
-            case 3: return "Relay " + (e.id + 1) + (e.a ? " on" : " off");
-            case 4: return "Error: " + e.n;
-            case 5: return "Error cleared: " + e.n;
-            case 6: return "Warning: " + e.n;
-            case 7: return "Warning cleared: " + e.n;
-            case 8: return "Charge mode " + (eventChargeModes[e.a] || e.a) + " to " + (eventChargeModes[e.id] || e.id);
-            case 9: return "Event log cleared";
+            case 1: return t.rule + " " + eventRuleName(e.id, e.n) + " " + t.triggered + ruleChangeText(e, true, t);
+            case 2: return t.rule + " " + eventRuleName(e.id, e.n) + " " + t.cleared + ruleChangeText(e, false, t);
+            case 3: return t.relay + " " + (e.id + 1) + " " + (e.a === 2 ? t.pulsed : (e.a ? t.on : t.off))
+                + (e.n ? " " + t.byRule + " " + eventRuleName(e.c, e.n) : " (" + t.defaultState + ")");
+            case 4: return t.error + " " + eventCodeName(t.errors, e.id, e.n);
+            case 5: return t.errorCleared + " " + eventCodeName(t.errors, e.id, e.n);
+            case 6: return t.warning + " " + eventCodeName(t.warnings, e.id, e.n);
+            case 7: return t.warningCleared + " " + eventCodeName(t.warnings, e.id, e.n);
+            case 8: return t.chargeMode + " " + eventCodeName(t.chargeModes, e.a, e.a) + " " + t.to + " "
+                + eventCodeName(t.chargeModes, e.id, e.id);
+            case 9: return t.logCleared;
+            case 10: return t.controllerStart + " " + e.v + ", " + t.resetReason + " "
+                + eventCodeName(t.resetReasons, e.id, e.id);
             default: return "Event " + e.ty;
         }
+    }
+
+    // Before NTP has set the clock the controller time is around 1970, show the start number
+    // and the time since that start instead, e.g. "Start 3 + 00:12:05"
+    function eventTime(e) {
+        if (e.t >= 1577836800) {
+            return new Date(e.t * 1000).toLocaleString();
+        }
+        const pad = function (v) { return String(v).padStart(2, '0'); };
+        const days = Math.floor(e.up / 86400);
+        const hms = pad(Math.floor(e.up / 3600) % 24) + ":" + pad(Math.floor(e.up / 60) % 60) + ":" + pad(e.up % 60);
+        return eventT().start + " " + e.s + " + " + (days > 0 ? days + "d " : "") + hms;
     }
 
     function loadEvents() {
@@ -1886,7 +1969,7 @@ $(function () {
             const body = $("#eventsTable tbody").empty();
             $.each(data.events, function (index, e) {
                 const row = $("<tr></tr>");
-                row.append($("<td></td>").text(new Date(e.t * 1000).toLocaleString()));
+                row.append($("<td></td>").text(eventTime(e)));
                 row.append($("<td></td>").text(eventText(e)));
                 body.append(row);
             });
@@ -1894,7 +1977,7 @@ $(function () {
     }
 
     $("#clearevents").on('click', function () {
-        if (!confirm("Clear the event log?")) {
+        if (!confirm(eventT().confirmClear)) {
             return;
         }
         $.ajax({

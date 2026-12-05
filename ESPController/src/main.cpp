@@ -1180,33 +1180,34 @@ static void PublishRules()
 
 // Record errors and warnings appearing and going away in the event log.  Rule and charge mode
 // changes are recorded where they happen (Rules::setRuleStatus / setChargingMode), but the errors
-// and warnings are cleared and set again on every rules run, so compare with the previous run.
-// Only called from rules_task.
+// and warnings are cleared and set again on every rules run, so the event log compares them with
+// the previous run (kept across a restart).  Only called from rules_task.
 static void RecordErrorAndWarningEvents()
 {
-  static std::array<bool, 1 + MAXIMUM_InternalErrorCode> previousError{};
-  static std::array<bool, 1 + MAXIMUM_InternalWarningCode> previousWarning{};
+  static_assert(MAXIMUM_InternalErrorCode < 32, "error codes must fit in a 32 bit mask");
+  static_assert(MAXIMUM_InternalWarningCode < 32, "warning codes must fit in a 32 bit mask");
 
+  uint32_t errors = 0;
   // Index zero is "no error"/"no warning"
   for (uint8_t i = 1; i <= MAXIMUM_InternalErrorCode; i++)
   {
-    const bool now = rules_working.ErrorCodes.at(i) != InternalErrorCode::NoError;
-    if (now != previousError[i])
+    if (rules_working.ErrorCodes.at(i) != InternalErrorCode::NoError)
     {
-      previousError[i] = now;
-      eventlog.Add(now ? EventType::ErrorSet : EventType::ErrorCleared, i);
+      errors |= 1UL << i;
     }
   }
 
+  uint32_t warnings = 0;
   for (uint8_t i = 1; i <= MAXIMUM_InternalWarningCode; i++)
   {
-    const bool now = rules_working.WarningCodes.at(i) != InternalWarningCode::NoWarning;
-    if (now != previousWarning[i])
+    if (rules_working.WarningCodes.at(i) != InternalWarningCode::NoWarning)
     {
-      previousWarning[i] = now;
-      eventlog.Add(now ? EventType::WarningSet : EventType::WarningCleared, i);
+      warnings |= 1UL << i;
     }
   }
+
+  eventlog.RecordErrors(errors);
+  eventlog.RecordWarnings(warnings);
 }
 
 void ProcessRules()
@@ -1448,11 +1449,14 @@ void pulse_relay_off(const TimerHandle_t)
     ProcessRules();
 
     RelayState relay[RELAY_TOTAL];
+    // Rule that decided the state of each relay, for the event log
+    uint8_t relayCause[RELAY_TOTAL];
 
     // Set defaults based on configuration
     for (int8_t y = 0; y < RELAY_TOTAL; y++)
     {
       relay[y] = mysettings.rulerelaydefault[y] == RELAY_ON ? RELAY_ON : RELAY_OFF;
+      relayCause[y] = EVENT_NO_RULE;
     }
 
     // Test the rules (in reverse order)
@@ -1465,6 +1469,8 @@ void pulse_relay_off(const TimerHandle_t)
           // Dont change relay if its set to ignore/X
           if (mysettings.rulerelaystate[n][y] != RELAY_X)
           {
+            // Rules are tested in reverse order, so the lowest rule number wins
+            relayCause[y] = (uint8_t)n;
             if (mysettings.rulerelaystate[n][y] == RELAY_ON)
             {
               relay[y] = RELAY_ON;
@@ -1493,7 +1499,18 @@ void pulse_relay_off(const TimerHandle_t)
         // Record the previous state of the relay, to use on the next loop to prevent chatter
         previousRelayState[n] = relay[n];
 
-        eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0);
+        if (mysettings.relaytype[n] != RELAY_PULSE)
+        {
+          eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0, 0,
+                       EVENT_NO_MEASUREMENT, relayCause[n]);
+        }
+        else if (relay[n] == RelayState::RELAY_ON)
+        {
+          // A pulse relay only gives a short pulse when it changes to on, pulse_relay_off()
+          // switches the output off again a moment later.  The change back to off does nothing
+          // at the output, so it is not recorded.
+          eventlog.Add(EventType::RelayChanged, n, 2, 0, EVENT_NO_MEASUREMENT, relayCause[n]);
+        }
 
         if (mysettings.relaytype[n] == RELAY_PULSE)
         {
@@ -4057,6 +4074,9 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
            chip_info.model, chip_info.revision, chip_info.cores, chip_info.features);
 
   esp_core_dump_init();
+
+  // Before anything can add events: keeps the log of the previous run after a restart/crash
+  eventlog.Init();
 
   BuildHostname();
   hal.ConfigurePins();

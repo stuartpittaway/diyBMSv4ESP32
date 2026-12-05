@@ -760,15 +760,15 @@
       </table>
     </div>
 
-    <h1>Events</h1>
-    <p>Rules, relays, errors, warnings and charge mode changes, newest first. The last 50 are kept in memory and are lost when the controller restarts.</p>
+    <h1 id="evTitle">Events</h1>
+    <p id="evHelp">Rules, relays, errors, warnings and charge mode changes, newest first. The last 50 are kept, they survive a restart or crash of the controller but are lost when the power is removed.</p>
     <div class="region wide">
       <p><button type="button" id="clearevents" title="Clear the event log">Clear event log</button></p>
       <table id="eventsTable">
         <thead>
           <tr>
-            <th>Date/time</th>
-            <th>Event</th>
+            <th id="evt1">Date/time</th>
+            <th id="evt2">Event</th>
           </tr>
         </thead>
         <tbody></tbody>
