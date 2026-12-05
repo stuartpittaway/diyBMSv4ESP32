@@ -405,6 +405,9 @@ input[type='close']{width:150pt;padding:10px}
 .page .region.wide{width:98%}
 .page .region h2{font-size:.95em;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid var(--border)}
 .page .region h2:not(:first-child){margin-top:14px}
+/* SD card and flash file lists: scroll inside the panel when there are lots of files */
+#sdcardfiles,#flashfiles{max-height:320px;overflow-y:auto;margin:6px 0;padding-right:8px;border:1px solid var(--border);border-radius:6px}
+#sdcardfiles:empty,#flashfiles:empty{display:none}
 /* Diagnostics: wrap the core dump instead of running off the card, compact task table */
 #backtrace{font-family:var(--font-mono);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0;padding:10px 12px;border:1px solid var(--border);border-radius:6px}
 #backtrace:empty{display:none}
