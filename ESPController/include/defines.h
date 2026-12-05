@@ -22,6 +22,9 @@
 // Total number of cells a single controler can handle (memory limitation)
 const uint8_t maximum_controller_cell_modules =200;
 
+// Value reported in the temperature fields of CellModuleInfo when a module has no (or has not yet read a) temperature sensor
+const int8_t TEMPERATURE_NOT_AVAILABLE = -40;
+
 typedef union
 {
   float value;
@@ -144,6 +147,10 @@ struct diybms_eeprom_settings
 
   uint16_t graph_voltagehigh;
   uint16_t graph_voltagelow;
+  // Seconds before the TFT screen goes to sleep
+  uint8_t tft_sleep_seconds;
+  // Bar labels on the home page graph: 0=automatic (hide above 24 cells), 1=always show, 2=never show
+  uint8_t graph_labels;
 
   uint8_t BypassOverTempShutdown;
   uint16_t BypassThresholdmV;
@@ -184,12 +191,17 @@ struct diybms_eeprom_settings
 
   char language[2 + 1];
 
+  // Optional friendly name/label for this DIYBMS instance, shown in the web page header (empty = none)
+  char friendly_name[32 + 1];
+
   ProtocolEmulation protocol;
   CanBusInverter canbusinverter;
   //CANBUS baud rate, 250=250k, 500=500k
   uint16_t canbusbaud;
   //Nominal battery capacity (amp hours) 
   uint16_t nominalbatcap;
+  // Nominal cell voltage in millivolts (e.g. 3200 for LFP), used for nominal kWh remaining
+  uint16_t nominalcellmv;
   // Maximum charge voltage - scale 0.1
   uint16_t chargevolt;
   // Maximum charge current - scale 0.1
@@ -322,6 +334,9 @@ struct CellModuleInfo
   bool bypassOverTemp : 1;
   // Introduced for v490 all-in-one cells, prevents changes to module configuration
   bool ChangesProhibited : 1;
+  /// @brief A voltage reading arrived after the settings were read, so the reading
+  /// was taken with the calibration multiplier the controller knows about
+  bool voltageSinceSettings : 1;
 
   /// @brief actual cell voltage (millivolts)
   uint16_t voltagemV;
@@ -353,6 +368,9 @@ struct CellModuleInfo
   uint16_t BoardVersionNumber;
   /// @brief Last 4 bytes of GITHUB version
   uint32_t CodeVersionNumber;
+  /// @brief Year and week of the commit the module firmware came from, year in the high
+  /// byte.  Zero from a module from before this was reported.
+  uint16_t CodeYearWeek;
   /// @brief Value of PWM timer for load shedding
   uint16_t PWMValue;
 
@@ -388,6 +406,17 @@ enum CardAction : uint8_t
 
 // This holds all the cell information in a large array array
 extern CellModuleInfo cmi[maximum_controller_cell_modules];
+
+// Calibration: collects the next voltage replies of a single module
+#define CALIB_CAPTURE_MAX 10
+struct CalibCapture
+{
+  volatile uint8_t module; // 0xFF = no capture active
+  volatile uint8_t wanted;
+  volatile uint8_t count;
+  volatile uint16_t mV[CALIB_CAPTURE_MAX];
+};
+extern CalibCapture calibCapture;
 
 struct avrprogramsettings
 {
@@ -504,5 +533,14 @@ struct wifi_eeprom_settings
   uint32_t wifi_dns2;
   uint8_t manualConfig;
 };
+
+// Nominal energy remaining (kWh) = nominal capacity (Ah) x SoC x (series cells x nominal cell voltage)
+// This is an estimate: it ignores voltage sag and the discharge curve.
+inline float NominalRemainingKwh(const diybms_eeprom_settings &settings, float stateofcharge)
+{
+  const float remaining_ah = (float)settings.nominalbatcap * (stateofcharge / 100.0F);
+  const float nominal_pack_volts = (float)settings.totalNumberOfSeriesModules * ((float)settings.nominalcellmv / 1000.0F);
+  return (remaining_ah * nominal_pack_volts) / 1000.0F;
+}
 
 #endif

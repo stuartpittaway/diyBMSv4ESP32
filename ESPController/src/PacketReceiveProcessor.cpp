@@ -3,6 +3,8 @@ static constexpr const char *const TAG = "diybms-rx";
 
 #include "PacketReceiveProcessor.h"
 
+CalibCapture calibCapture = {0xFF, 0, 0, {0}};
+
 bool PacketReceiveProcessor::HasCommsTimedOut() const
 {
   // We timeout the comms if we don't receive a packet within 3 times the normal
@@ -74,9 +76,10 @@ bool PacketReceiveProcessor::ProcessReply(const PacketStruct *receivebuffer)
           // as we have a clean snapshot of voltages and statues
 
           ESP_LOGD(TAG, "Finished all reads");
-          if (voltageandstatussnapshot_task_handle != NULL)
+          if (_tft_screen_available && updatetftdisplay_task_handle != nullptr)
           {
-            xTaskNotify(voltageandstatussnapshot_task_handle, 0x00, eNotifyAction::eNoAction);
+            // Refresh the TFT display
+            xTaskNotify(updatetftdisplay_task_handle, 0x00, eNotifyAction::eNoAction);
           }
         }
         break;
@@ -231,7 +234,18 @@ void PacketReceiveProcessor::ProcessReplyVoltage()
 
     if (cellptr->voltagemV > 0)
     {
+      // Calibration capture: record replies of the selected module
+      if (calibCapture.module == _packetbuffer.start_address + i && calibCapture.count < calibCapture.wanted)
+      {
+        calibCapture.mV[calibCapture.count] = cellptr->voltagemV;
+        calibCapture.count = calibCapture.count + 1;
+      }
+
       cellptr->valid = true;
+      if (cellptr->settingsCached)
+      {
+        cellptr->voltageSinceSettings = true;
+      }
     }
   }
 }
@@ -254,6 +268,7 @@ void PacketReceiveProcessor::ProcessReplySettings()
 
   // TODO: Validate m here to prevent array overflow
   cmi[m].settingsCached = true;
+  cmi[m].voltageSinceSettings = false;
 
   FLOATUNION_t myFloat;
 
@@ -282,6 +297,9 @@ void PacketReceiveProcessor::ProcessReplySettings()
   cmi[m].External_BCoefficient = _packetbuffer.moduledata[9];
   // uint16_t
   cmi[m].BoardVersionNumber = _packetbuffer.moduledata[10];
+
+  // Zero from a module from before it reported this
+  cmi[m].CodeYearWeek = _packetbuffer.moduledata[11];
 
   cmi[m].CodeVersionNumber = (_packetbuffer.moduledata[14] << 16) + _packetbuffer.moduledata[15];
 }

@@ -21,7 +21,6 @@
 #define USE_ESP_IDF_LOG 1
 static constexpr const char *const TAG = "diybms";
 
-#define CONFIG_DISABLE_HAL_LOCKS 1
 
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -77,11 +76,13 @@ extern "C"
 #include "pylonforce_canbus.h"
 #include "pylon_rs485.h"
 #include "string_utils.h"
+#include "fake_cell_data.h"
 
 #include <SPI.h>
 #include "CurrentMonitorINA229.h"
 
 #include "history.h"
+#include "event_log.h"
 
 CurrentMonitorINA229 currentmon_internal = CurrentMonitorINA229();
 extern void randomCharacters(char *value, int length);
@@ -103,9 +104,6 @@ bool net_services_started = false;
 
 History history = History();
 
-// holds modbus data
-uint8_t frame[256];
-
 CardAction card_action = CardAction::Idle;
 
 // Screen variables in tft.cpp
@@ -121,7 +119,35 @@ extern httpd_handle_t _myserver;
 
 wifi_eeprom_settings _wificonfig;
 
+// Published rules snapshot, read by every other task (CAN/RS485 inverter, web, MQTT, TFT...)
 Rules rules;
+// Private working copy, only ever touched by rules_task (via ProcessRules).
+// Rule outcomes, charging mode and timers persist here between cycles.
+static Rules rules_working;
+// Guards "rules" and "currentMonitor" whilst new values are copied in - see SharedDataLock
+SemaphoreHandle_t shared_data_mutex = nullptr;
+
+// Task notification bits sent to rules_task to request state changes from other tasks
+#define RULES_NOTIFY_RESET_RULES 0x01
+#define RULES_NOTIFY_RESET_CHARGEMODE 0x02
+
+extern TaskHandle_t rule_task_handle;
+
+void RequestRulesReset()
+{
+  if (rule_task_handle != nullptr)
+  {
+    xTaskNotify(rule_task_handle, RULES_NOTIFY_RESET_RULES, eNotifyAction::eSetBits);
+  }
+}
+void RequestChargingModeReset()
+{
+  if (rule_task_handle != nullptr)
+  {
+    xTaskNotify(rule_task_handle, RULES_NOTIFY_RESET_CHARGEMODE, eNotifyAction::eSetBits);
+  }
+}
+
 diybms_eeprom_settings mysettings;
 uint8_t TotalNumberOfCells() { return mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules; }
 
@@ -142,8 +168,11 @@ TimerHandle_t led_off_timer;
 TimerHandle_t pulse_relay_off_timer;
 
 TaskHandle_t sdcardlog_task_handle = nullptr;
-TaskHandle_t sdcardlog_outputs_task_handle = nullptr;
-TaskHandle_t rule_state_change_task_handle = nullptr;
+// One task writes the output status log to the SD card and publishes rule state over MQTT,
+// wait for either of these notification bits (see output_events_task)
+TaskHandle_t output_events_task_handle = nullptr;
+static constexpr uint32_t OUTPUT_EVENT_SDCARD = 0x01;
+static constexpr uint32_t OUTPUT_EVENT_MQTT_RULES = 0x02;
 TaskHandle_t avrprog_task_handle = nullptr;
 TaskHandle_t enqueue_task_handle = nullptr;
 TaskHandle_t transmit_task_handle = nullptr;
@@ -151,7 +180,6 @@ TaskHandle_t replyqueue_task_handle = nullptr;
 TaskHandle_t lazy_task_handle = nullptr;
 TaskHandle_t rule_task_handle = nullptr;
 
-TaskHandle_t voltageandstatussnapshot_task_handle = nullptr;
 TaskHandle_t updatetftdisplay_task_handle = nullptr;
 TaskHandle_t periodic_task_handle = nullptr;
 TaskHandle_t interrupt_task_handle = nullptr;
@@ -206,22 +234,6 @@ void LED(uint8_t bits)
 
 // When triggered, the VOLTAGE and STATUS in the CellModuleInfo structure are accurate and consistant at this point in time.
 // Good point to apply rules and update screen/statistics
-[[noreturn]] void voltageandstatussnapshot_task(void *)
-{
-  for (;;)
-  {
-    // Wait until this task is triggered, when
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-    if (_tft_screen_available)
-    {
-      // Refresh the TFT display
-      xTaskNotify(updatetftdisplay_task_handle, 0x00, eNotifyAction::eNoAction);
-    }
-
-  } // end for
-}
-
 std::string ip4_to_string(const uint32_t ipaddr)
 {
   return std::to_string((uint8_t)(ipaddr))
@@ -422,9 +434,9 @@ bool check_sdcard_freespace()
 }
 
 /// @brief Log cell monitoring data to SDCARD
-/// @param filename
-/// @param timeinfo
-void log_cell_monitoring_data_to_sdcard(std::string filename, const tm timeinfo)
+/// @param filename path of file (read-only)
+/// @param timeinfo local time snapshot (read-only)
+void log_cell_monitoring_data_to_sdcard(const std::string &filename, const tm &timeinfo)
 {
   if (!check_sdcard_freespace())
   {
@@ -541,7 +553,7 @@ void log_cell_monitoring_data_to_sdcard(std::string filename, const tm timeinfo)
 /// @brief Log current monitoring data to SD CARD
 /// @param cmon_filename
 /// @param timeinfo
-void log_current_data_to_sdcard(std::string cmon_filename, const tm timeinfo)
+void log_current_data_to_sdcard(const std::string &cmon_filename, const tm &timeinfo)
 {
   if (!check_sdcard_freespace())
   {
@@ -669,19 +681,7 @@ void log_current_data_to_sdcard(std::string cmon_filename, const tm timeinfo)
   } // end for loop
 }
 
-// Triggered when
-[[noreturn]] void rule_state_change_task(void *)
-{
-  for (;;)
-  {
-    // Wait until this task is triggered https://www.freertos.org/ulTaskNotifyTake.html
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-    mqtt3(&rules, previousRelayState);
-  }
-}
-
-void sdcardlog_output(std::string filename, const tm timeinfo)
+void sdcardlog_output(const std::string &filename, const tm &timeinfo)
 {
   if (!check_sdcard_freespace())
   {
@@ -751,20 +751,29 @@ void sdcardlog_output(std::string filename, const tm timeinfo)
   ESP_LOGI(TAG, "Output State logging");
 }
 
-// Writes a status log of the OUTPUT STATUES to the SD Card in CSV format
-[[noreturn]] void sdcardlog_outputs_task(void *)
+// Low priority worker for two jobs that are triggered by notification bits:
+//  - OUTPUT_EVENT_SDCARD: write a status log of the OUTPUT STATES to the SD Card in CSV format
+//  - OUTPUT_EVENT_MQTT_RULES: publish the rule/relay state over MQTT
+[[noreturn]] void output_events_task(void *)
 {
   for (;;)
   {
-    // Wait until this task is triggered https://www.freertos.org/ulTaskNotifyTake.html
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    // Wait until this task is triggered, and clear the bits we are about to handle
+    uint32_t events = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &events, portMAX_DELAY);
 
-    if (_sd_card_installed &&
+    if (events & OUTPUT_EVENT_MQTT_RULES)
+    {
+      mqtt3(&rules, previousRelayState);
+    }
+
+    if ((events & OUTPUT_EVENT_SDCARD) &&
+        _sd_card_installed &&
         !_avrsettings.programmingModeEnabled &&
         mysettings.loggingEnabled &&
         _controller_state == ControllerState::Running)
     {
-      ESP_LOGD(TAG, "sdcardlog_outputs_task");
+      ESP_LOGD(TAG, "output_events_task: SD card");
 
       struct tm timeinfo;
       // getLocalTime has delay() functions in it :-(
@@ -1120,7 +1129,12 @@ void onPacketReceived()
         }
 
         transmitBuffer.crc = CRC16::CalculateArray((uint8_t *)&transmitBuffer, sizeof(PacketStruct) - 2);
+#ifdef FAKE_CELL_DATA
+        // Test builds: answer from the simulated module string instead of the serial port
+        FakeSerial_Transmit(&transmitBuffer);
+#else
         myPacketSerial.sendBuffer((byte *)&transmitBuffer);
+#endif
 
         // Output the packet we just transmitted to debug console
         // #if defined(PACKET_LOGGING_SEND)
@@ -1154,169 +1168,251 @@ void onPacketReceived()
 // Runs the rules and populates rule_outcome array with true/false for each rule
 // Rules based on module parameters/readings like voltage and temperature
 // are only processed once every module has returned at least 1 reading/communication
+// ProcessRules builds its results in the private "rules_working" copy, then publishes
+// a complete snapshot to the shared "rules" object (see PublishRules).
+// Other tasks must never see "rules" part way through being recalculated.
+static void PublishRules()
+{
+  // Copying the object is quick (a few hundred bytes), so readers are never blocked for long
+  SharedDataLock lock;
+  rules = rules_working;
+}
+
+// Record errors and warnings appearing and going away in the event log.  Rule and charge mode
+// changes are recorded where they happen (Rules::setRuleStatus / setChargingMode), but the errors
+// and warnings are cleared and set again on every rules run, so the event log compares them with
+// the previous run (kept across a restart).  Only called from rules_task.
+static void RecordErrorAndWarningEvents()
+{
+  static_assert(MAXIMUM_InternalErrorCode < 32, "error codes must fit in a 32 bit mask");
+  static_assert(MAXIMUM_InternalWarningCode < 32, "warning codes must fit in a 32 bit mask");
+
+  uint32_t errors = 0;
+  // Index zero is "no error"/"no warning"
+  for (uint8_t i = 1; i <= MAXIMUM_InternalErrorCode; i++)
+  {
+    if (rules_working.ErrorCodes.at(i) != InternalErrorCode::NoError)
+    {
+      errors |= 1UL << i;
+    }
+  }
+
+  uint32_t warnings = 0;
+  for (uint8_t i = 1; i <= MAXIMUM_InternalWarningCode; i++)
+  {
+    if (rules_working.WarningCodes.at(i) != InternalWarningCode::NoWarning)
+    {
+      warnings |= 1UL << i;
+    }
+  }
+
+  eventlog.RecordErrors(errors);
+  eventlog.RecordWarnings(warnings);
+}
+
 void ProcessRules()
 {
-  rules.ClearValues();
-  rules.ClearWarnings();
-  rules.ClearErrors();
+  // Apply any state changes requested by other tasks (e.g. web server) to the working copy
+  // Read and clear any pending request bits, without waiting
+  uint32_t notifybits = 0;
+  xTaskNotifyWait(0, UINT32_MAX, &notifybits, 0);
 
-  rules.setRuleStatus(Rule::BMSError, false);
+  if (notifybits & RULES_NOTIFY_RESET_RULES)
+  {
+    rules_working.resetAllRules();
+  }
+  if (notifybits & RULES_NOTIFY_RESET_CHARGEMODE)
+  {
+    rules_working.setChargingMode(ChargingMode::standard);
+  }
+
+  // Take a consistent copy of the current monitor readings to use for this whole calculation
+  // Static to save stack, this is only ever called from rules_task
+  static currentmonitoring_struct cm_snapshot;
+  {
+    SharedDataLock lock;
+    cm_snapshot = currentMonitor;
+  }
+
+  rules_working.ClearValues();
+  rules_working.ClearWarnings();
+  rules_working.ClearErrors();
+
+  // BMSError is decided during this run and applied once, so it only changes (and is only
+  // recorded in the event log) when its value really changes
+  bool bmsError = false;
 
   auto totalConfiguredModules = TotalNumberOfCells();
   if (totalConfiguredModules > maximum_controller_cell_modules)
   {
     // System is configured with more than maximum modules - abort!
-    rules.SetError(InternalErrorCode::TooManyModules);
+    rules_working.SetError(InternalErrorCode::TooManyModules);
   }
 
   if (receiveProc.totalModulesFound > 0 && receiveProc.totalModulesFound != totalConfiguredModules)
   {
     // Found more or less modules than configured for
-    rules.SetError(InternalErrorCode::ModuleCountMismatch);
+    rules_working.SetError(InternalErrorCode::ModuleCountMismatch);
   }
 
   // Communications error...
   if (receiveProc.HasCommsTimedOut())
   {
-    rules.SetError(InternalErrorCode::CommunicationsError);
-    rules.setRuleStatus(Rule::BMSError, true);
+    rules_working.SetError(InternalErrorCode::CommunicationsError);
+    bmsError = true;
+
+    // A module may have been swapped, forget the cached settings so they are read again
+    for (uint8_t i = 0; i < maximum_controller_cell_modules; i++)
+    {
+      cmi[i].settingsCached = false;
+      cmi[i].voltageSinceSettings = false;
+    }
   }
 
-  if (rules.ruleOutcome(Rule::EmergencyStop))
+  if (rules_working.ruleOutcome(Rule::EmergencyStop))
   {
-    rules.SetError(InternalErrorCode::ErrorEmergencyStop);
+    rules_working.SetError(InternalErrorCode::ErrorEmergencyStop);
   }
 
   // Raise error is the current shunt stops responding for over 45 seconds
   if (mysettings.currentMonitoringEnabled)
   {
-    auto secondsSinceLastMessage = (int64_t)((esp_timer_get_time() - currentMonitor.timestamp) / 1000000);
+    auto secondsSinceLastMessage = (int64_t)((esp_timer_get_time() - cm_snapshot.timestamp) / 1000000);
     if (secondsSinceLastMessage > 45)
     {
-      rules.SetError(InternalErrorCode::CommunicationsError);
-      rules.setRuleStatus(Rule::BMSError, true);
+      rules_working.SetError(InternalErrorCode::CommunicationsError);
+      bmsError = true;
     }
   }
 
-  rules.highestBankRange = 0;
-  rules.numberOfBalancingModules = 0;
+  rules_working.highestBankRange = 0;
+  rules_working.numberOfBalancingModules = 0;
   uint8_t cellid = 0;
   for (uint8_t bank = 0; bank < mysettings.totalNumberOfBanks; bank++)
   {
     for (uint8_t i = 0; i < mysettings.totalNumberOfSeriesModules; i++)
     {
-      rules.ProcessCell(bank, cellid, &cmi[cellid], mysettings.cellmaxmv);
+      rules_working.ProcessCell(bank, cellid, &cmi[cellid], mysettings.cellmaxmv);
 
       if (cmi[cellid].valid && cmi[cellid].settingsCached)
       {
 
         if (cmi[cellid].BypassThresholdmV != mysettings.BypassThresholdmV)
         {
-          rules.SetWarning(InternalWarningCode::ModuleInconsistantBypassVoltage);
+          rules_working.SetWarning(InternalWarningCode::ModuleInconsistantBypassVoltage);
         }
 
         if (cmi[cellid].BypassOverTempShutdown != mysettings.BypassOverTempShutdown)
         {
-          rules.SetWarning(InternalWarningCode::ModuleInconsistantBypassTemperature);
+          rules_working.SetWarning(InternalWarningCode::ModuleInconsistantBypassTemperature);
         }
 
         if (cmi[cellid].inBypass)
         {
-          rules.numberOfBalancingModules++;
+          rules_working.numberOfBalancingModules++;
         }
 
         if (cmi[0].settingsCached && cmi[cellid].CodeVersionNumber != cmi[0].CodeVersionNumber)
         {
           // Do all the modules have the same version of code as module zero?
-          rules.SetWarning(InternalWarningCode::ModuleInconsistantCodeVersion);
+          rules_working.SetWarning(InternalWarningCode::ModuleInconsistantCodeVersion);
         }
 
         if (cmi[0].settingsCached && cmi[cellid].BoardVersionNumber != cmi[0].BoardVersionNumber)
         {
           // Do all the modules have the same hardware revision?
-          rules.SetWarning(InternalWarningCode::ModuleInconsistantBoardRevision);
+          rules_working.SetWarning(InternalWarningCode::ModuleInconsistantBoardRevision);
         }
       }
 
       cellid++;
     }
-    rules.ProcessBank(bank);
+    rules_working.ProcessBank(bank);
   }
 
-  rules.CalculateChargingMode(&mysettings, &currentMonitor);
+  rules_working.CalculateChargingMode(&mysettings, &cm_snapshot);
   // Need to call these even if Dynamic is switched off, as it seeds the internal variables with the correct values
-  rules.CalculateDynamicChargeVoltage(&mysettings, cmi);
-  rules.CalculateDynamicChargeCurrent(&mysettings);
+  rules_working.CalculateDynamicChargeVoltage(&mysettings, cmi);
+  rules_working.CalculateDynamicChargeCurrent(&mysettings);
 
   if (mysettings.loggingEnabled && !_sd_card_installed && !_avrsettings.programmingModeEnabled)
   {
-    rules.SetWarning(InternalWarningCode::LoggingEnabledNoSDCard);
+    rules_working.SetWarning(InternalWarningCode::LoggingEnabledNoSDCard);
   }
 
   if (_avrsettings.programmingModeEnabled)
   {
-    rules.SetWarning(InternalWarningCode::AVRProgrammingMode);
+    rules_working.SetWarning(InternalWarningCode::AVRProgrammingMode);
   }
 
-  if (rules.invalidModuleCount > 0)
+  if (rules_working.invalidModuleCount > 0)
   {
     // Some modules are not yet valid
-    rules.SetError(InternalErrorCode::WaitingForModulesToReply);
+    rules_working.SetError(InternalErrorCode::WaitingForModulesToReply);
   }
 
-  if (_controller_state == ControllerState::Running && rules.zeroVoltageModuleCount > 0)
+  if (_controller_state == ControllerState::Running && rules_working.zeroVoltageModuleCount > 0)
   {
-    rules.SetError(InternalErrorCode::ZeroVoltModule);
-    rules.setRuleStatus(Rule::BMSError, true);
+    rules_working.SetError(InternalErrorCode::ZeroVoltModule);
+    bmsError = true;
   }
 
-  rules.RunRules(
+  rules_working.setRuleStatus(Rule::BMSError, bmsError);
+
+  rules_working.RunRules(
       mysettings.rulevalue,
       mysettings.rulehysteresis,
       emergencyStop,
       minutesSinceMidnight(),
-      &currentMonitor);
+      &cm_snapshot);
 
-  if (rules.moduleHasExternalTempSensor == false)
+  if (rules_working.moduleHasExternalTempSensor == false)
   {
     // NoExternalTempSensor
-    rules.SetWarning(InternalWarningCode::NoExternalTempSensor);
+    rules_working.SetWarning(InternalWarningCode::NoExternalTempSensor);
   }
 
   if (mysettings.protocol != ProtocolEmulation::EMULATION_DISABLED)
   {
-    if (!rules.IsChargeAllowed(&mysettings))
+    if (!rules_working.IsChargeAllowed(&mysettings))
     {
       // Charge prevented
-      rules.SetWarning(InternalWarningCode::ChargePrevented);
+      rules_working.SetWarning(InternalWarningCode::ChargePrevented);
     }
-    if (!rules.IsDischargeAllowed(&mysettings))
+    if (!rules_working.IsDischargeAllowed(&mysettings))
     {
       // Discharge prevented
-      rules.SetWarning(InternalWarningCode::DischargePrevented);
+      rules_working.SetWarning(InternalWarningCode::DischargePrevented);
     }
   }
+
+  // Calculation complete - make the new results visible to other tasks.
+  // Do this before the controller can move into "Running" state, so the inverter
+  // tasks never see Running with a stale snapshot.
+  PublishRules();
+
+  RecordErrorAndWarningEvents();
 
   if (_controller_state == ControllerState::Stabilizing)
   {
     // Check for zero volt modules - not a problem whilst we are in stabilizing start up mode
-    if (rules.zeroVoltageModuleCount == 0 && rules.invalidModuleCount == 0)
+    if (rules_working.zeroVoltageModuleCount == 0 && rules_working.invalidModuleCount == 0)
     {
       // Every module has been read and they all returned a voltage move to running state
       SetControllerState(ControllerState::Running);
     }
   }
 
-  if (rules.ruleOutcome(Rule::EmergencyStop))
+  if (rules_working.ruleOutcome(Rule::EmergencyStop))
   {
     // Lowest 3 bits are RGB led GREEN/RED/BLUE
     LED(RGBLED::Red);
   }
 
-  if (rules.numberOfActiveErrors > 0 || rules.WarningCodes.at(InternalWarningCode::AVRProgrammingMode) != InternalWarningCode::NoWarning)
+  if (rules_working.numberOfActiveErrors > 0 || rules_working.WarningCodes.at(InternalWarningCode::AVRProgrammingMode) != InternalWarningCode::NoWarning)
   {
     // We have active errors, or AVR programming mode is enabled
-    ESP_LOGI(TAG, "Active errors=%u", rules.numberOfActiveErrors);
+    ESP_LOGI(TAG, "Active errors=%u", rules_working.numberOfActiveErrors);
 
     // Wake up the screen, this will also trigger it to update the display
     wake_up_tft(true);
@@ -1339,7 +1435,7 @@ void pulse_relay_off(const TimerHandle_t)
   }
 
   // Fire task to record state of outputs to SD Card
-  xTaskNotify(sdcardlog_outputs_task_handle, 0x00, eNotifyAction::eNoAction);
+  xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
 }
 
 [[noreturn]] void rules_task(void *)
@@ -1353,23 +1449,28 @@ void pulse_relay_off(const TimerHandle_t)
     ProcessRules();
 
     RelayState relay[RELAY_TOTAL];
+    // Rule that decided the state of each relay, for the event log
+    uint8_t relayCause[RELAY_TOTAL];
 
     // Set defaults based on configuration
     for (int8_t y = 0; y < RELAY_TOTAL; y++)
     {
       relay[y] = mysettings.rulerelaydefault[y] == RELAY_ON ? RELAY_ON : RELAY_OFF;
+      relayCause[y] = EVENT_NO_RULE;
     }
 
     // Test the rules (in reverse order)
     for (int8_t n = RELAY_RULES - 1; n >= 0; n--)
     {
-      if (rules.ruleOutcome((Rule)n) == true)
+      if (rules_working.ruleOutcome((Rule)n) == true)
       {
         for (int8_t y = 0; y < RELAY_TOTAL; y++)
         {
           // Dont change relay if its set to ignore/X
           if (mysettings.rulerelaystate[n][y] != RELAY_X)
           {
+            // Rules are tested in reverse order, so the lowest rule number wins
+            relayCause[y] = (uint8_t)n;
             if (mysettings.rulerelaystate[n][y] == RELAY_ON)
             {
               relay[y] = RELAY_ON;
@@ -1398,6 +1499,19 @@ void pulse_relay_off(const TimerHandle_t)
         // Record the previous state of the relay, to use on the next loop to prevent chatter
         previousRelayState[n] = relay[n];
 
+        if (mysettings.relaytype[n] != RELAY_PULSE)
+        {
+          eventlog.Add(EventType::RelayChanged, n, relay[n] == RelayState::RELAY_ON ? 1 : 0, 0,
+                       EVENT_NO_MEASUREMENT, relayCause[n]);
+        }
+        else if (relay[n] == RelayState::RELAY_ON)
+        {
+          // A pulse relay only gives a short pulse when it changes to on, pulse_relay_off()
+          // switches the output off again a moment later.  The change back to off does nothing
+          // at the output, so it is not recorded.
+          eventlog.Add(EventType::RelayChanged, n, 2, 0, EVENT_NO_MEASUREMENT, relayCause[n]);
+        }
+
         if (mysettings.relaytype[n] == RELAY_PULSE)
         {
           previousRelayPulse[n] = true;
@@ -1419,13 +1533,13 @@ void pulse_relay_off(const TimerHandle_t)
     if (changes)
     {
       // Fire task to record state of outputs to SD Card
-      xTaskNotify(sdcardlog_outputs_task_handle, 0x00, eNotifyAction::eNoAction);
+      xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
     }
 
-    if (changes || rules.anyRuleTriggered())
+    if (changes || rules_working.anyRuleTriggered())
     {
       // A rule is TRUE or relay state has changed, so MQTT report it...
-      xTaskNotify(rule_state_change_task_handle, 0x00, eNotifyAction::eNoAction);
+      xTaskNotify(output_events_task_handle, OUTPUT_EVENT_MQTT_RULES, eSetBits);
     }
   }
 }
@@ -1751,11 +1865,11 @@ void BuildHostname()
     chipId |= ((ESP.getEfuseMac() >> (40 - i)) & 0xff) << i;
   }
   // DIYBMS-00000000
-  char buffer[10];
-  snprintf(buffer, sizeof(buffer), "%08X", chipId);
+  std::array<char, 10> buffer{}; // room for 8 hex digits + null
+  snprintf(buffer.data(), buffer.size(), "%08X", chipId);
 
   hostname.clear();
-  hostname.append("DIYBMS-").append(buffer);
+  hostname.append("DIYBMS-").append(buffer.data());
 }
 
 void wifi_init_sta(void)
@@ -1867,19 +1981,27 @@ uint16_t calculateCRC(const uint8_t *f, uint8_t bufferSize)
   return temp;
 }
 
+#include <cstring> // memcpy
+
 uint8_t SetMobusRegistersFromFloat(uint8_t *cmd, uint8_t ptr, float value)
 {
-  FloatUnionType fut;
-  fut.value = value;
-  // 4 bytes
-  cmd[ptr] = (uint8_t)(fut.word[0] >> 8);
-  ptr++;
-  cmd[ptr] = (uint8_t)(fut.word[0] & 0xFF);
-  ptr++;
-  cmd[ptr] = (uint8_t)(fut.word[1] >> 8);
-  ptr++;
-  cmd[ptr] = (uint8_t)(fut.word[1] & 0xFF);
-  ptr++;
+  // reinterpret the float bits using memcpy to avoid undefined behaviour
+  static_assert(sizeof(uint32_t) == sizeof(float), "unexpected float size");
+
+  uint32_t asInt;
+  std::memcpy(&asInt, &value, sizeof(asInt));
+
+  // produce same byte order as the previous union-based code
+  uint8_t byte0 = asInt & 0xFF;
+  uint8_t byte1 = (asInt >> 8) & 0xFF;
+  uint8_t byte2 = (asInt >> 16) & 0xFF;
+  uint8_t byte3 = (asInt >> 24) & 0xFF;
+
+  // network/modbus order: byte1, byte0, byte3, byte2
+  cmd[ptr++] = byte1;
+  cmd[ptr++] = byte0;
+  cmd[ptr++] = byte3;
+  cmd[ptr++] = byte2;
 
   return ptr;
 }
@@ -1923,8 +2045,11 @@ void PZEM017_SetShuntType(uint8_t modbusAddress, uint16_t shuntMaxCurrent)
   xQueueSend(rs485_transmit_q_handle, &cmd, portMAX_DELAY);
 
   // Zero all data
-  memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-  currentMonitor.validReadings = false;
+  {
+    SharedDataLock lock;
+    memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
+    currentMonitor.validReadings = false;
+  }
 }
 
 void PZEM017_SetDeviceAddress(uint8_t newAddress)
@@ -1950,8 +2075,11 @@ void PZEM017_SetDeviceAddress(uint8_t newAddress)
   ESP_LOGD(TAG, "Sent PZEM_017 change address");
 
   // Zero all data
-  memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-  currentMonitor.validReadings = false;
+  {
+    SharedDataLock lock;
+    memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
+    currentMonitor.validReadings = false;
+  }
   xQueueSend(rs485_transmit_q_handle, &cmd, portMAX_DELAY);
 }
 
@@ -2161,7 +2289,7 @@ void CurrentMonitorSetBasicSettings(uint16_t shuntmv, uint16_t shuntmaxcur, uint
 }
 
 // Save the current monitor advanced settings back to the internal device
-void CurrentMonitorSetRelaySettingsInternal(currentmonitoring_struct newvalues)
+void CurrentMonitorSetRelaySettingsInternal(const currentmonitoring_struct &newvalues)
 {
   // Internal current shunt doesn't support any of the relay trigger values
   // so only TempCompEnabled is stored
@@ -2196,7 +2324,7 @@ void CurrentMonitorSetRelaySettingsInternal(currentmonitoring_struct newvalues)
 }
 
 // Save the current monitor advanced settings back to the device over MODBUS/RS485
-void CurrentMonitorSetRelaySettingsExternal(currentmonitoring_struct newvalues)
+void CurrentMonitorSetRelaySettingsExternal(const currentmonitoring_struct &newvalues)
 {
   uint8_t flag1 = 0;
   uint8_t flag2 = 0;
@@ -2414,11 +2542,17 @@ void CurrentMonitorSetAdvancedSettings(currentmonitoring_struct newvalues)
   {
     mysettings.currentMonitoring_shuntcal = newvalues.modbus.shuntcal;
     mysettings.currentMonitoring_temperaturelimit = newvalues.modbus.temperaturelimit;
-    mysettings.currentMonitoring_overvoltagelimit = 100 * newvalues.modbus.overvoltagelimit;
-    mysettings.currentMonitoring_undervoltagelimit = 100 * newvalues.modbus.undervoltagelimit;
-    mysettings.currentMonitoring_overcurrentlimit = 100 * newvalues.modbus.overcurrentlimit;
-    mysettings.currentMonitoring_undercurrentlimit = 100 * newvalues.modbus.undercurrentlimit;
-    mysettings.currentMonitoring_overpowerlimit = newvalues.modbus.overpowerlimit;
+    // convert floats to scaled integers with explicit cast to avoid precision warnings
+    mysettings.currentMonitoring_overvoltagelimit = static_cast<int16_t>(lroundf(
+        100.0f * newvalues.modbus.overvoltagelimit));
+    mysettings.currentMonitoring_undervoltagelimit = static_cast<int16_t>(lroundf(
+        100.0f * newvalues.modbus.undervoltagelimit));
+    mysettings.currentMonitoring_overcurrentlimit = static_cast<int32_t>(lroundf(
+        100.0f * newvalues.modbus.overcurrentlimit));
+    mysettings.currentMonitoring_undercurrentlimit = static_cast<int32_t>(lroundf(
+        100.0f * newvalues.modbus.undercurrentlimit));
+    mysettings.currentMonitoring_overpowerlimit = static_cast<int32_t>(lroundf(
+        newvalues.modbus.overpowerlimit));
     mysettings.currentMonitoring_shunttempcoefficient = newvalues.modbus.shunttempcoefficient;
     ValidateConfiguration(&mysettings);
     SaveConfiguration(&mysettings);
@@ -2448,8 +2582,11 @@ void CurrentMonitorSetAdvancedSettings(currentmonitoring_struct newvalues)
   ESP_LOGD(TAG, "Advanced save settings");
 
   // Zero all data
-  memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-  currentMonitor.validReadings = false;
+  {
+    SharedDataLock lock;
+    memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
+    currentMonitor.validReadings = false;
+  }
 }
 
 // Swap the two 16 bit words in a 32bit word
@@ -2458,9 +2595,25 @@ static inline unsigned int word16swap32(unsigned int __bsx)
   return ((__bsx & 0xffff0000) >> 16) | ((__bsx & 0x0000ffff) << 16);
 }
 
-// Extract the current monitor MODBUS registers into our internal STRUCTURE variables
-void ProcessDIYBMSCurrentMonitorRegisterReply(uint8_t length)
+// Copy a complete set of current monitor values into the shared "currentMonitor" struct
+static void PublishCurrentMonitor(const currentmonitoring_struct &newvalues)
 {
+  SharedDataLock lock;
+  currentMonitor = newvalues;
+}
+
+// Extract the current monitor MODBUS registers into our internal STRUCTURE variables
+void ProcessDIYBMSCurrentMonitorRegisterReply(const uint8_t *frame, uint8_t length)
+{
+  // Build the new values in a private copy, then publish them in one go (see PublishCurrentMonitor)
+  // so other tasks never see a part decoded/byte swapped struct.
+  // Static to save stack, this is only ever called from the rs485_rx task.
+  static currentmonitoring_struct cm;
+  {
+    SharedDataLock lock;
+    cm = currentMonitor;
+  }
+
   // ESP_LOGD(TAG, "Modbus len=%i, struct len=%i", length, sizeof(currentmonitor_raw_modbus));
 
   // ESP_LOG_BUFFER_HEXDUMP(TAG, &frame[3], length, esp_log_level_t::ESP_LOG_DEBUG);
@@ -2468,13 +2621,14 @@ void ProcessDIYBMSCurrentMonitorRegisterReply(uint8_t length)
   if (sizeof(currentmonitor_raw_modbus) != length)
   {
     // Abort if the packet sizes are different
-    memset(&currentMonitor.modbus, 0, sizeof(currentmonitor_raw_modbus));
-    currentMonitor.validReadings = false;
+    memset(&cm.modbus, 0, sizeof(currentmonitor_raw_modbus));
+    cm.validReadings = false;
+    PublishCurrentMonitor(cm);
     return;
   }
 
   // Now byte swap to align to ESP32 endiness, and copy as we go into new structure
-  auto *ptr = (uint8_t *)&currentMonitor.modbus;
+  auto *ptr = (uint8_t *)&cm.modbus;
   for (size_t i = 0; i < length; i += 2)
   {
     uint8_t temp = frame[3 + i];
@@ -2483,21 +2637,28 @@ void ProcessDIYBMSCurrentMonitorRegisterReply(uint8_t length)
   }
 
   // Finally, we have to fix the 32 bit fields
-  currentMonitor.modbus.milliamphour_out = word16swap32(currentMonitor.modbus.milliamphour_out);
-  currentMonitor.modbus.milliamphour_in = word16swap32(currentMonitor.modbus.milliamphour_in);
-  currentMonitor.modbus.daily_milliamphour_out = word16swap32(currentMonitor.modbus.daily_milliamphour_out);
-  currentMonitor.modbus.daily_milliamphour_in = word16swap32(currentMonitor.modbus.daily_milliamphour_in);
-  currentMonitor.modbus.firmwareversion = word16swap32(currentMonitor.modbus.firmwareversion);
-  currentMonitor.modbus.firmwaredatetime = word16swap32(currentMonitor.modbus.firmwaredatetime);
+  cm.modbus.milliamphour_out = word16swap32(cm.modbus.milliamphour_out);
+  cm.modbus.milliamphour_in = word16swap32(cm.modbus.milliamphour_in);
+  cm.modbus.daily_milliamphour_out = word16swap32(cm.modbus.daily_milliamphour_out);
+  cm.modbus.daily_milliamphour_in = word16swap32(cm.modbus.daily_milliamphour_in);
+  cm.modbus.firmwareversion = word16swap32(cm.modbus.firmwareversion);
+  cm.modbus.firmwaredatetime = word16swap32(cm.modbus.firmwaredatetime);
 
-  // ESP_LOG_BUFFER_HEXDUMP(TAG, &currentMonitor.modbus, sizeof(currentmonitor_raw_modbus), esp_log_level_t::ESP_LOG_DEBUG);
+  // ESP_LOG_BUFFER_HEXDUMP(TAG, &cm.modbus, sizeof(currentmonitor_raw_modbus), esp_log_level_t::ESP_LOG_DEBUG);
 
-  currentMonitor.timestamp = esp_timer_get_time();
+  // https://github.com/stuartpittaway/diyBMSv4ESP32/issues/240
+  // The shunt board sends a power figure taken from its INA228's POWER register, which is
+  // specified against full scale rather than against the reading, so its error is a fixed
+  // number of watts.  Voltage and current arrive in the same reply and are specified
+  // against the reading, so use those instead - the same thing the onboard monitor does.
+  cm.modbus.power = cm.modbus.voltage * abs(cm.modbus.current);
+
+  cm.timestamp = esp_timer_get_time();
 
   // High byte
-  auto flag1 = (uint8_t)(currentMonitor.modbus.flags >> 8);
+  auto flag1 = (uint8_t)(cm.modbus.flags >> 8);
   // Low byte
-  auto flag2 = (uint8_t)(currentMonitor.modbus.flags);
+  auto flag2 = (uint8_t)(cm.modbus.flags);
 
   // ESP_LOGD(TAG, "Read relay trigger settings %u %u", flag1, flag2);
 
@@ -2512,15 +2673,15 @@ void ProcessDIYBMSCurrentMonitorRegisterReply(uint8_t length)
 9|ADC Range 0=±163.84 mV, 1=±40.96 mV (only 40.96mV supported by diyBMS)|Read only
 */
 
-  currentMonitor.TemperatureOverLimit = flag1 & bit(DIAG_ALRT_FIELD::TMPOL);
-  currentMonitor.CurrentOverLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTOL);
-  currentMonitor.CurrentUnderLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTUL);
-  currentMonitor.VoltageOverlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSOL);
-  currentMonitor.VoltageUnderlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSUL);
-  currentMonitor.PowerOverLimit = flag1 & bit(DIAG_ALRT_FIELD::POL);
+  cm.TemperatureOverLimit = flag1 & bit(DIAG_ALRT_FIELD::TMPOL);
+  cm.CurrentOverLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTOL);
+  cm.CurrentUnderLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTUL);
+  cm.VoltageOverlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSOL);
+  cm.VoltageUnderlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSUL);
+  cm.PowerOverLimit = flag1 & bit(DIAG_ALRT_FIELD::POL);
 
-  currentMonitor.TempCompEnabled = flag1 & B00000010;
-  currentMonitor.ADCRange4096mV = flag1 & B00000001;
+  cm.TempCompEnabled = flag1 & B00000010;
+  cm.ADCRange4096mV = flag1 & B00000001;
 
   /*
 8|Relay Trigger on TMPOL|Read write
@@ -2532,19 +2693,21 @@ void ProcessDIYBMSCurrentMonitorRegisterReply(uint8_t length)
 2|Existing Relay state (0=off)|Read write
 1|Factory reset bit (always 0 when read)|Read write
 */
-  currentMonitor.RelayTriggerTemperatureOverLimit = flag2 & bit(DIAG_ALRT_FIELD::TMPOL);
-  currentMonitor.RelayTriggerCurrentOverLimit = flag2 & bit(DIAG_ALRT_FIELD::SHNTOL);
-  currentMonitor.RelayTriggerCurrentUnderLimit = flag2 & bit(DIAG_ALRT_FIELD::SHNTUL);
-  currentMonitor.RelayTriggerVoltageOverlimit = flag2 & bit(DIAG_ALRT_FIELD::BUSOL);
-  currentMonitor.RelayTriggerVoltageUnderlimit = flag2 & bit(DIAG_ALRT_FIELD::BUSUL);
-  currentMonitor.RelayTriggerPowerOverLimit = flag2 & bit(DIAG_ALRT_FIELD::POL);
-  currentMonitor.RelayState = flag2 & B00000010;
+  cm.RelayTriggerTemperatureOverLimit = flag2 & bit(DIAG_ALRT_FIELD::TMPOL);
+  cm.RelayTriggerCurrentOverLimit = flag2 & bit(DIAG_ALRT_FIELD::SHNTOL);
+  cm.RelayTriggerCurrentUnderLimit = flag2 & bit(DIAG_ALRT_FIELD::SHNTUL);
+  cm.RelayTriggerVoltageOverlimit = flag2 & bit(DIAG_ALRT_FIELD::BUSOL);
+  cm.RelayTriggerVoltageUnderlimit = flag2 & bit(DIAG_ALRT_FIELD::BUSUL);
+  cm.RelayTriggerPowerOverLimit = flag2 & bit(DIAG_ALRT_FIELD::POL);
+  cm.RelayState = flag2 & B00000010;
   // Last bit is for factory reset (always zero)
 
-  currentMonitor.chargeefficiency = ((float)currentMonitor.modbus.raw_chargeefficiency) / 100.0F;
-  currentMonitor.stateofcharge = ((float)currentMonitor.modbus.raw_stateofcharge) / 100.0F;
+  cm.chargeefficiency = ((float)cm.modbus.raw_chargeefficiency) / 100.0F;
+  cm.stateofcharge = ((float)cm.modbus.raw_stateofcharge) / 100.0F;
 
-  currentMonitor.validReadings = true;
+  cm.validReadings = true;
+
+  PublishCurrentMonitor(cm);
 
   TimeToSoCCalculation();
 }
@@ -2552,16 +2715,22 @@ void ProcessDIYBMSCurrentMonitorRegisterReply(uint8_t length)
 // Extract onboard/internal current monitor values into our internal STRUCTURE variables
 void ProcessDIYBMSCurrentMonitorInternal()
 {
-  //memset(&currentMonitor.modbus, 0, sizeof(currentmonitor_raw_modbus));
-  currentMonitor.validReadings = false;
+  // Build the new values in a private copy, then publish them in one go (see PublishCurrentMonitor)
+  // so other tasks never see a half updated struct.
+  // Static to save stack, this is only ever called from the rs485_tx task.
+  static currentmonitoring_struct cm;
+  {
+    SharedDataLock lock;
+    cm = currentMonitor;
+  }
 
-  currentMonitor.timestamp = esp_timer_get_time();
-  currentMonitor.modbus.milliamphour_out = currentmon_internal.calc_milliamphour_out();
-  currentMonitor.modbus.milliamphour_in = currentmon_internal.calc_milliamphour_in();
-  currentMonitor.modbus.daily_milliamphour_out = currentmon_internal.calc_daily_milliamphour_out();
-  currentMonitor.modbus.daily_milliamphour_in = currentmon_internal.calc_daily_milliamphour_in();
-  currentMonitor.modbus.firmwareversion = (((uint32_t)GIT_VERSION_B1) << 16) + (uint32_t)GIT_VERSION_B2;
-  currentMonitor.modbus.firmwaredatetime = COMPILE_DATE_TIME_UTC_EPOCH;
+  cm.timestamp = esp_timer_get_time();
+  cm.modbus.milliamphour_out = currentmon_internal.calc_milliamphour_out();
+  cm.modbus.milliamphour_in = currentmon_internal.calc_milliamphour_in();
+  cm.modbus.daily_milliamphour_out = currentmon_internal.calc_daily_milliamphour_out();
+  cm.modbus.daily_milliamphour_in = currentmon_internal.calc_daily_milliamphour_in();
+  cm.modbus.firmwareversion = GIT_VERSION_SHORT;
+  cm.modbus.firmwaredatetime = COMMIT_DATE_TIME_UTC_EPOCH;
 
   /*
 16|TMPOL|Read only
@@ -2574,65 +2743,138 @@ void ProcessDIYBMSCurrentMonitorInternal()
 9|ADC Range 0=±163.84 mV, 1=±40.96 mV (only 40.96mV supported by diyBMS)|Read only
 */
   uint16_t flag1 = currentmon_internal.calc_alerts();
-  currentMonitor.TemperatureOverLimit = flag1 & bit(DIAG_ALRT_FIELD::TMPOL);
-  currentMonitor.CurrentOverLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTOL);
-  currentMonitor.CurrentUnderLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTUL);
-  currentMonitor.VoltageOverlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSOL);
-  currentMonitor.VoltageUnderlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSUL);
-  currentMonitor.PowerOverLimit = flag1 & bit(DIAG_ALRT_FIELD::POL);
+  cm.TemperatureOverLimit = flag1 & bit(DIAG_ALRT_FIELD::TMPOL);
+  cm.CurrentOverLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTOL);
+  cm.CurrentUnderLimit = flag1 & bit(DIAG_ALRT_FIELD::SHNTUL);
+  cm.VoltageOverlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSOL);
+  cm.VoltageUnderlimit = flag1 & bit(DIAG_ALRT_FIELD::BUSUL);
+  cm.PowerOverLimit = flag1 & bit(DIAG_ALRT_FIELD::POL);
 
-  currentMonitor.TempCompEnabled = currentmon_internal.calc_tempcompenabled();
-  currentMonitor.ADCRange4096mV = true;
+  cm.TempCompEnabled = currentmon_internal.calc_tempcompenabled();
+  cm.ADCRange4096mV = true;
   // mysettings.currentMonitoring_tempcompenabled = currentmon_internal.calc_tempcompenabled();
 
-  currentMonitor.RelayTriggerTemperatureOverLimit = false;
-  currentMonitor.RelayTriggerCurrentOverLimit = false;
-  currentMonitor.RelayTriggerCurrentUnderLimit = false;
-  currentMonitor.RelayTriggerVoltageOverlimit = false;
-  currentMonitor.RelayTriggerVoltageUnderlimit = false;
-  currentMonitor.RelayTriggerPowerOverLimit = false;
-  currentMonitor.RelayState = false;
+  cm.RelayTriggerTemperatureOverLimit = false;
+  cm.RelayTriggerCurrentOverLimit = false;
+  cm.RelayTriggerCurrentUnderLimit = false;
+  cm.RelayTriggerVoltageOverlimit = false;
+  cm.RelayTriggerVoltageUnderlimit = false;
+  cm.RelayTriggerPowerOverLimit = false;
+  cm.RelayState = false;
 
-  currentMonitor.modbus.temperature = currentmon_internal.calc_temperature();
-  currentMonitor.modbus.temperaturelimit = currentmon_internal.calc_temperaturelimit();
-  currentMonitor.modbus.shunttempcoefficient = currentmon_internal.calc_shunttempcoefficient();
-  currentMonitor.modbus.batterycapacityamphour = currentmon_internal.calc_batterycapacityAh();
-  currentMonitor.modbus.shuntmaxcurrent = currentmon_internal.calc_shuntmaxcurrent();
-  currentMonitor.modbus.shuntmillivolt = currentmon_internal.calc_shuntmillivolt();
-  currentMonitor.modbus.shuntcal = currentmon_internal.calc_shuntcalibration();
-  currentMonitor.modbus.modelnumber = 0x229;
-  currentMonitor.modbus.power = currentmon_internal.calc_power();
-  currentMonitor.modbus.overpowerlimit = currentmon_internal.calc_overpowerlimit();
-  currentMonitor.modbus.voltage = currentmon_internal.calc_voltage();
-  currentMonitor.modbus.current = currentmon_internal.calc_current();
-  currentMonitor.modbus.shuntresistance = currentmon_internal.calc_shuntresistance();
-  currentMonitor.modbus.tailcurrentamps = currentmon_internal.calc_tailcurrentamps();
-  currentMonitor.chargeefficiency = currentmon_internal.calc_charge_efficiency_factor();
-  currentMonitor.stateofcharge = currentmon_internal.calc_state_of_charge();
-  currentMonitor.modbus.fullychargedvoltage = currentmon_internal.calc_fullychargedvoltage();
-  currentMonitor.modbus.overvoltagelimit = currentmon_internal.calc_overvoltagelimit();
-  currentMonitor.modbus.undervoltagelimit = currentmon_internal.calc_undervoltagelimit();
-  currentMonitor.modbus.overcurrentlimit = currentmon_internal.calc_overcurrentlimit();
-  currentMonitor.modbus.undercurrentlimit = currentmon_internal.calc_undercurrentlimit();
+  cm.modbus.temperature = currentmon_internal.calc_temperature();
+  cm.modbus.temperaturelimit = currentmon_internal.calc_temperaturelimit();
+  cm.modbus.shunttempcoefficient = currentmon_internal.calc_shunttempcoefficient();
+  cm.modbus.batterycapacityamphour = currentmon_internal.calc_batterycapacityAh();
+  cm.modbus.shuntmaxcurrent = currentmon_internal.calc_shuntmaxcurrent();
+  cm.modbus.shuntmillivolt = currentmon_internal.calc_shuntmillivolt();
+  cm.modbus.shuntcal = currentmon_internal.calc_shuntcalibration();
+  cm.modbus.modelnumber = 0x229;
+  cm.modbus.power = currentmon_internal.calc_power();
+  cm.modbus.overpowerlimit = currentmon_internal.calc_overpowerlimit();
+  cm.modbus.voltage = currentmon_internal.calc_voltage();
+  cm.modbus.current = currentmon_internal.calc_current();
+  cm.modbus.shuntresistance = currentmon_internal.calc_shuntresistance();
+  cm.modbus.tailcurrentamps = currentmon_internal.calc_tailcurrentamps();
+  cm.chargeefficiency = currentmon_internal.calc_charge_efficiency_factor();
+  cm.stateofcharge = currentmon_internal.calc_state_of_charge();
+  cm.modbus.fullychargedvoltage = currentmon_internal.calc_fullychargedvoltage();
+  cm.modbus.overvoltagelimit = currentmon_internal.calc_overvoltagelimit();
+  cm.modbus.undervoltagelimit = currentmon_internal.calc_undervoltagelimit();
+  cm.modbus.overcurrentlimit = currentmon_internal.calc_overcurrentlimit();
+  cm.modbus.undercurrentlimit = currentmon_internal.calc_undercurrentlimit();
 
-  currentMonitor.validReadings = true;
+  cm.validReadings = true;
+
+  PublishCurrentMonitor(cm);
+
   TimeToSoCCalculation();
 
   /*
-  ESP_LOGD(TAG, "WDog = %u", currentMonitor.modbus.watchdogcounter);
-  ESP_LOGD(TAG, "SOC = %i", currentMonitor.stateofcharge);
+  ESP_LOGD(TAG, "WDog = %u", cm.modbus.watchdogcounter);
+  ESP_LOGD(TAG, "SOC = %i", cm.stateofcharge);
 
-  ESP_LOGD(TAG, "Volt = %f", currentMonitor.modbus.voltage);
-  ESP_LOGD(TAG, "Curr = %f", currentMonitor.modbus.current);
-  ESP_LOGD(TAG, "Temp = %i", currentMonitor.modbus.temperature);
+  ESP_LOGD(TAG, "Volt = %f", cm.modbus.voltage);
+  ESP_LOGD(TAG, "Curr = %f", cm.modbus.current);
+  ESP_LOGD(TAG, "Temp = %i", cm.modbus.temperature);
 
-  ESP_LOGD(TAG, "Out = %f", currentMonitor.modbus.milliamphour_in);
-  ESP_LOGD(TAG, "In = %f", currentMonitor.modbus.milliamphour_out);
+  ESP_LOGD(TAG, "Out = %f", cm.modbus.milliamphour_in);
+  ESP_LOGD(TAG, "In = %f", cm.modbus.milliamphour_out);
 
-  ESP_LOGD(TAG, "Ver = %x", currentMonitor.modbus.firmwareversion);
-  ESP_LOGD(TAG, "Date = %u", currentMonitor.modbus.firmwaredatetime);
+  ESP_LOGD(TAG, "Ver = %x", cm.modbus.firmwareversion);
+  ESP_LOGD(TAG, "Date = %u", cm.modbus.firmwaredatetime);
 */
 }
+#ifdef FAKE_CELL_DATA
+// Demo mode: simulate the current monitor, as no shunt is attached.
+// State of charge swings +/-10% around 65% over two hours, the current is the rate of
+// change of that (positive = charging, negative = discharging) with a little ripple.
+static void ProcessFakeCurrentMonitor()
+{
+  // Static, only ever called from the rs485_tx task
+  static currentmonitoring_struct cm;
+  static int64_t lastMicros = 0;
+  static double milliampHourIn = 0;
+  static double milliampHourOut = 0;
+
+  constexpr float swingPercent = 10.0F;
+  constexpr float periodSeconds = 7200.0F;
+  const float omega = 2.0F * (float)M_PI / periodSeconds;
+
+  const int64_t nowMicros = esp_timer_get_time();
+  const float seconds = (float)nowMicros / 1000000.0F;
+  const float capacityAh = mysettings.nominalbatcap > 0 ? (float)mysettings.nominalbatcap : 100.0F;
+
+  const float soc = 65.0F + swingPercent * sinf(omega * seconds);
+  const float current = (capacityAh / 100.0F) * swingPercent * omega * cosf(omega * seconds) * 3600.0F + 0.5F * sinf(seconds * 0.7F);
+
+  // Pack voltage is the sum of the simulated cells in one bank
+  uint32_t packMillivolts = 0;
+  for (uint8_t i = 0; i < mysettings.totalNumberOfSeriesModules && i < maximum_controller_cell_modules; i++)
+  {
+    packMillivolts += cmi[i].voltagemV;
+  }
+  const float voltage = (float)packMillivolts / 1000.0F;
+
+  if (lastMicros != 0)
+  {
+    const double hours = (double)(nowMicros - lastMicros) / 3600000000.0;
+    if (current >= 0)
+      milliampHourIn += (double)current * 1000.0 * hours;
+    else
+      milliampHourOut += (double)(-current) * 1000.0 * hours;
+  }
+  lastMicros = nowMicros;
+
+  cm.timestamp = nowMicros;
+  cm.validReadings = true;
+  cm.modbus.voltage = voltage;
+  cm.modbus.current = current;
+  cm.modbus.power = voltage * fabsf(current);
+  cm.modbus.milliamphour_in = (uint32_t)milliampHourIn;
+  cm.modbus.milliamphour_out = (uint32_t)milliampHourOut;
+  cm.modbus.daily_milliamphour_in = (uint32_t)milliampHourIn;
+  cm.modbus.daily_milliamphour_out = (uint32_t)milliampHourOut;
+  cm.modbus.temperature = 25;
+  cm.modbus.flags = 0;
+  cm.modbus.batterycapacityamphour = (uint16_t)capacityAh;
+  cm.modbus.shuntmaxcurrent = 200;
+  cm.modbus.shuntmillivolt = 50;
+  cm.modbus.modelnumber = 0x229;
+  cm.modbus.firmwareversion = GIT_VERSION_SHORT;
+  cm.modbus.firmwaredatetime = COMMIT_DATE_TIME_UTC_EPOCH;
+  cm.modbus.watchdogcounter++;
+  cm.chargeefficiency = 0.99F;
+  cm.stateofcharge = soc;
+  cm.TempCompEnabled = false;
+  cm.ADCRange4096mV = true;
+
+  PublishCurrentMonitor(cm);
+
+  TimeToSoCCalculation();
+}
+#endif
+
 /// ESP32 CAN bus status strings, used for periodic status reporting
 static const char *ESP32_TWAI_STATUS_STRINGS[] = {
     "STOPPED",               // CAN_STATE_STOPPED
@@ -2649,6 +2891,13 @@ void _send_canbus_message(const uint32_t identifier, const uint8_t *buffer, cons
   message.data_length_code = length;
 
   memcpy(&message.data, buffer, length);
+
+#ifdef FAKE_CELL_DATA
+  // Demo mode: no frame is sent, just block for a little while like the real driver does
+  vTaskDelay(pdMS_TO_TICKS(FakeCanbus_TxDelayMs()));
+  canbus_messages_sent++;
+  return;
+#endif
 
   // If there is a bus error, we attempt to recover it later, transmitted messages are lost, but this
   // isn't a problem, as they are repeated every few seconds.
@@ -2802,7 +3051,14 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
 
     // Wait for message to be received, up to 20 seconds
     twai_message_t message;
+#ifdef FAKE_CELL_DATA
+    // Demo mode: emulate the inverter sending us a message every so often
+    vTaskDelay(pdMS_TO_TICKS(FAKE_CAN_RX_INTERVAL_MS));
+    FakeCanbus_NextReceived(&message);
+    esp_err_t res = ESP_OK;
+#else
     esp_err_t res = twai_receive(&message, pdMS_TO_TICKS(20000));
+#endif
     if (res == ESP_OK)
     {
       canbus_messages_received++;
@@ -2903,6 +3159,9 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
 // RS485 receive
 [[noreturn]] void rs485_rx(void *)
 {
+  // Holds the received MODBUS reply, only used by this task
+  uint8_t frame[256];
+
   for (;;)
   {
     // If Pylon Tech RS485 protocol emulation is enabled, MODBUS current shunt can't be used
@@ -2966,6 +3225,7 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
               }
               else if (cmd == 3 && id == mysettings.currentMonitoringModBusAddress)
               {
+                SharedDataLock lock;
                 // 75mV shunt (hard coded for PZEM)
                 currentMonitor.modbus.shuntmillivolt = 75;
 
@@ -2993,6 +3253,7 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
                 // ESP_LOG_BUFFER_HEXDUMP(TAG, frame, len, esp_log_level_t::ESP_LOG_DEBUG);
 
                 // memset(&currentMonitor.modbus, 0, sizeof(currentmonitor_raw_modbus));
+                SharedDataLock lock;
                 currentMonitor.validReadings = true;
                 currentMonitor.timestamp = esp_timer_get_time();
                 // voltage in 0.01V
@@ -3013,7 +3274,7 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
             {
               if (id == mysettings.currentMonitoringModBusAddress && cmd == 3)
               {
-                ProcessDIYBMSCurrentMonitorRegisterReply(length);
+                ProcessDIYBMSCurrentMonitorRegisterReply(frame, length);
 
                 if (_tft_screen_available)
                 {
@@ -3049,7 +3310,10 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
         ESP_LOGE(TAG, "Short packet %i bytes", len);
 
         // Indicate that the current monitor values are now invalid/unknown
+        // (not in demo mode, nothing is attached and the simulated readings stay valid)
+#ifndef FAKE_CELL_DATA
         currentMonitor.validReadings = false;
+#endif
       }
 
       // Notify sending queue, to continue
@@ -3071,6 +3335,11 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
 
     if (mysettings.currentMonitoringEnabled == true)
     {
+#ifdef FAKE_CELL_DATA
+      // Demo mode: simulated readings for whichever current monitor type is selected
+      ProcessFakeCurrentMonitor();
+      continue;
+#endif
 
       if (mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL)
       {
@@ -3166,7 +3435,7 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
       mqtt2(&receiveProc, &prg, prg.queueLength(), &rules);
 
       // Trigger mqtt3 as well (on a periodic schedule)
-      xTaskNotify(rule_state_change_task_handle, 0x00, eNotifyAction::eNoAction);
+      xTaskNotify(output_events_task_handle, OUTPUT_EVENT_MQTT_RULES, eSetBits);
 
       countdown_mqtt2 = 25;
     }
@@ -3195,6 +3464,16 @@ void send_ext_canbus_message(const uint32_t identifier, const uint8_t *buffer, c
 void CalculateStateOfHealth(diybms_eeprom_settings *settings)
 {
   float batcap_mah = 1000.0F * settings->nominalbatcap;
+
+  // Avoid divide by zero (NaN/infinity) if the capacity or expected cycle count is not set
+  if (batcap_mah <= 0.0F || settings->soh_lifetime_battery_cycles == 0)
+  {
+    ESP_LOGW(TAG, "State of health not calculated, nominal capacity or lifetime cycles is zero");
+    settings->soh_estimated_battery_cycles = 0;
+    settings->soh_percent = 100.0F;
+    return;
+  }
+
   float in = (float)settings->soh_total_milliamphour_in / batcap_mah;
   float out = (float)settings->soh_total_milliamphour_out / batcap_mah;
   // Take worst case number of cycles
@@ -3609,7 +3888,7 @@ bool LoadWiFiConfigFromSDCard(const bool existingConfigValid)
   wifi["ssid"].as<String>().toCharArray(_new_config.wifi_ssid, sizeof(_new_config.wifi_ssid));
   wifi["password"].as<String>().toCharArray(_new_config.wifi_passphrase, sizeof(_new_config.wifi_passphrase));
 
-  if (wifi.containsKey("ip"))
+  if (wifi["ip"].is<String>())
   {
     // If the "ip" key exists, then it must be the newer format WIFI JSON document
     ip4_addr_t ipadd;
@@ -3747,7 +4026,7 @@ void resumeTasksAfterFirmwareUpdateFailure()
   vTaskResume(updatetftdisplay_task_handle);
   vTaskResume(avrprog_task_handle);
   vTaskResume(sdcardlog_task_handle);
-  vTaskResume(sdcardlog_outputs_task_handle);
+  vTaskResume(output_events_task_handle);
   vTaskResume(rs485_tx_task_handle);
   vTaskResume(service_rs485_transmit_q_task_handle);
   vTaskResume(canbus_tx_task_handle);
@@ -3760,7 +4039,7 @@ void suspendTasksDuringFirmwareUpdate()
   vTaskSuspend(updatetftdisplay_task_handle);
   vTaskSuspend(avrprog_task_handle);
   vTaskSuspend(sdcardlog_task_handle);
-  vTaskSuspend(sdcardlog_outputs_task_handle);
+  vTaskSuspend(output_events_task_handle);
   vTaskSuspend(rs485_tx_task_handle);
   vTaskSuspend(service_rs485_transmit_q_task_handle);
   vTaskSuspend(canbus_tx_task_handle);
@@ -3789,12 +4068,15 @@ void setup()
  (_|  |  \/   |_)  |  |  __)
          /
 
-CONTROLLER - ver:%s compiled %s
+CONTROLLER - ver:%s commit %s
 ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
-           GIT_VERSION, COMPILE_DATE_TIME,
+           GIT_VERSION, COMMIT_DATE_TIME,
            chip_info.model, chip_info.revision, chip_info.cores, chip_info.features);
 
   esp_core_dump_init();
+
+  // Before anything can add events: keeps the log of the previous run after a restart/crash
+  eventlog.Init();
 
   BuildHostname();
   hal.ConfigurePins();
@@ -3848,7 +4130,11 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
 
   history.Clear();
 
-  rules.resetAllRules();
+  shared_data_mutex = xSemaphoreCreateMutex();
+  assert(shared_data_mutex);
+
+  rules_working.resetAllRules();
+  rules = rules_working;
 
   LoadConfiguration(&mysettings);
   ValidateConfiguration(&mysettings);
@@ -3901,6 +4187,14 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
         currentmon_internal.SetSOCByMilliAmpCounter(in, out);
       }
 
+      // Time of the last full charge and the most mAh used since then (only saved once a full charge has been seen)
+      uint32_t lastFullCharge;
+      uint32_t maxUsed;
+      if (GetFullChargeInfo(&lastFullCharge, &maxUsed))
+      {
+        currentmon_internal.SetFullChargeInfo(lastFullCharge, maxUsed);
+      }
+
       currentmon_internal.TakeReadings();
 
       CalculateStateOfHealth(&mysettings);
@@ -3912,7 +4206,9 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
     hal.ReleaseVSPIMutex();
   }
 
-  rules.setChargingMode(ChargingMode::standard);
+  rules_working.setChargingMode(ChargingMode::standard);
+  // No other tasks are running yet, so publish directly
+  rules = rules_working;
 
   // Switch CAN chip TJA1051T/3 ON
   hal.CANBUSEnable(true);
@@ -3936,6 +4232,10 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
   reply_q_handle = xQueueCreate(4, sizeof(PacketStruct));
   assert(reply_q_handle);
 
+#ifdef FAKE_CELL_DATA
+  FakeSerial_Start();
+#endif
+
   led_off_timer = xTimerCreate("LEDOFF", pdMS_TO_TICKS(100), pdFALSE, (void *)1, &ledoff);
   assert(led_off_timer);
 
@@ -3945,25 +4245,23 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
   tftwake_timer = xTimerCreate("TFTWAKE", pdMS_TO_TICKS(50), pdFALSE, (void *)3, &tftwakeup);
   assert(tftwake_timer);
 
-  xTaskCreate(voltageandstatussnapshot_task, "snap", 1950, nullptr, 1, &voltageandstatussnapshot_task_handle);
   // Increased tftupd from 2000 to 2450 due to strange bug on rev3 ESP32 chips
-  xTaskCreate(updatetftdisplay_task, "tftupd", 2450, nullptr, 0, &updatetftdisplay_task_handle);
+  xTaskCreate(updatetftdisplay_task, "tftupd", 2962, nullptr, 0, &updatetftdisplay_task_handle);
   xTaskCreate(avrprog_task, "avrprog", 2450, &_avrsettings, configMAX_PRIORITIES - 3, &avrprog_task_handle);
 
   // High priority task
   xTaskCreate(interrupt_task, "int", 2050, nullptr, configMAX_PRIORITIES - 1, &interrupt_task_handle);
   xTaskCreate(sdcardlog_task, "sdlog", 3800, nullptr, 0, &sdcardlog_task_handle);
-  xTaskCreate(sdcardlog_outputs_task, "sdout", 3200, nullptr, 0, &sdcardlog_outputs_task_handle);
-  xTaskCreate(rule_state_change_task, "r_stat", 3000, nullptr, 0, &rule_state_change_task_handle);
+  xTaskCreate(output_events_task, "outev", 3200, nullptr, 0, &output_events_task_handle);
 
-  xTaskCreate(rs485_tx, "485_TX", 2940, nullptr, 1, &rs485_tx_task_handle);
+  xTaskCreate(rs485_tx, "485_TX", 3196, nullptr, 1, &rs485_tx_task_handle);
   xTaskCreate(rs485_rx, "485_RX", 2940, nullptr, 1, &rs485_rx_task_handle);
   xTaskCreate(service_rs485_transmit_q, "485_Q", 2950, nullptr, 1, &service_rs485_transmit_q_task_handle);
-  xTaskCreate(canbus_tx, "CAN_Tx", 4096, nullptr, 1, &canbus_tx_task_handle);
+  xTaskCreate(canbus_tx, "CAN_Tx", 3328, nullptr, 1, &canbus_tx_task_handle);
   xTaskCreate(canbus_rx, "CAN_Rx", 2950, nullptr, 1, &canbus_rx_task_handle);
   xTaskCreate(transmit_task, "Tx", 1950, nullptr, configMAX_PRIORITIES - 3, &transmit_task_handle);
   xTaskCreate(replyqueue_task, "rxq", 4096, nullptr, configMAX_PRIORITIES - 2, &replyqueue_task_handle);
-  xTaskCreate(lazy_tasks, "lazyt", 2500, nullptr, 0, &lazy_task_handle);
+  xTaskCreate(lazy_tasks, "lazyt", 3268, nullptr, 0, &lazy_task_handle);
 
   // Set relay defaults
   for (auto y = 0; y < RELAY_TOTAL; y++)
@@ -3973,15 +4271,15 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
     hal.SetOutputState(y, mysettings.rulerelaydefault[y]);
   }
   // Fire task to record state of outputs to SD Card
-  xTaskNotify(sdcardlog_outputs_task_handle, 0x00, eNotifyAction::eNoAction);
+  xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
 
   // We have just started...
   SetControllerState(ControllerState::Stabilizing);
 
   // Only run these after we have wifi...
-  xTaskCreate(enqueue_task, "enqueue", 1580, nullptr, configMAX_PRIORITIES / 2, &enqueue_task_handle);
+  xTaskCreate(enqueue_task, "enqueue", 1836, nullptr, configMAX_PRIORITIES / 2, &enqueue_task_handle);
   xTaskCreate(rules_task, "rules", 3400, nullptr, configMAX_PRIORITIES - 5, &rule_task_handle);
-  xTaskCreate(periodic_task, "period", 2850, nullptr, 0, &periodic_task_handle);
+  xTaskCreate(periodic_task, "period", 3362, nullptr, 0, &periodic_task_handle);
 
   // Start the wifi and connect to access point
   wifi_init_sta();
@@ -4011,7 +4309,7 @@ void ESPCoreDumpToJSON(JsonObject &doc)
     JsonObject core = doc["coredump"].to<JsonObject>();
     // A valid core dump is in FLASH storage
 
-    esp_core_dump_summary_t *summary = (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
+    auto *summary = (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
     if (summary)
     {
       if (esp_core_dump_get_summary(summary) == ESP_OK)
@@ -4045,14 +4343,12 @@ void ESPCoreDumpToJSON(JsonObject &doc)
         core["exc_vaddr"] = outputString;
 
         auto exc_a = core["exc_a"].to<JsonArray>();
-        ;
         for (auto value : summary->ex_info.exc_a)
         {
           ultoa(value, outputString, 16);
           exc_a.add(outputString);
         }
         auto epcx = core["epcx"].to<JsonArray>();
-        ;
         for (auto value : summary->ex_info.epcx)
         {
           ultoa(value, outputString, 16);
@@ -4079,10 +4375,10 @@ esp_err_t diagnosticJSON(httpd_req_t *req, char buffer[], int bufferLenMax)
   auto tasks = diag["tasks"].to<JsonArray>();
 
   // Array of pointers to the task handles we are going to examine
-  const std::array<TaskHandle_t *, 18> task_handle_ptrs =
-      {&sdcardlog_task_handle, &sdcardlog_outputs_task_handle, &rule_state_change_task_handle,
+  const std::array<TaskHandle_t *, 16> task_handle_ptrs =
+      {&sdcardlog_task_handle, &output_events_task_handle,
        &avrprog_task_handle, &enqueue_task_handle, &transmit_task_handle, &replyqueue_task_handle,
-       &lazy_task_handle, &rule_task_handle, &voltageandstatussnapshot_task_handle, &updatetftdisplay_task_handle,
+       &lazy_task_handle, &rule_task_handle, &updatetftdisplay_task_handle,
        &periodic_task_handle, &interrupt_task_handle, &rs485_tx_task_handle,
        &rs485_rx_task_handle, &service_rs485_transmit_q_task_handle,
        &canbus_tx_task_handle, &canbus_rx_task_handle};
@@ -4224,7 +4520,9 @@ void loop()
     if (flash_write_soc_timer > 10 && currentmon_internal.calc_state_of_charge() > 1.0F && mysettings.currentMonitoringEnabled && mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL)
     {
       flash_write_soc_timer = 0;
-      SaveStateOfCharge(currentmon_internal.raw_milliamphour_in(), currentmon_internal.raw_milliamphour_out());
+      SaveStateOfCharge(currentmon_internal.raw_milliamphour_in(), currentmon_internal.raw_milliamphour_out(),
+                        currentmon_internal.full_charge_known(), currentmon_internal.last_full_charge_time(),
+                        currentmon_internal.max_milliamphour_used_since_full());
     }
   }
 }

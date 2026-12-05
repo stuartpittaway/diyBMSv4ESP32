@@ -2,6 +2,7 @@
 static constexpr const char *const TAG = "diybms-set";
 
 #include "settings.h"
+#include <algorithm>  // for std::find_if used in applyRulesSettings
 
 /*
 THESE STRINGS ARE USED AS KEYS IN THE JSON SETTINGS BACKUP FILES
@@ -13,6 +14,8 @@ static const char baudRate_JSONKEY[] = "baudRate";
 static const char interpacketgap_JSONKEY[] = "interpacketgap";
 static const char graph_voltagehigh_JSONKEY[] = "graph_voltagehigh";
 static const char graph_voltagelow_JSONKEY[] = "graph_voltagelow";
+static const char tft_sleep_seconds_JSONKEY[] = "tft_sleep_seconds";
+static const char graph_labels_JSONKEY[] = "graph_labels";
 static const char BypassOverTempShutdown_JSONKEY[] = "BypassOverTempShutdown";
 static const char BypassThresholdmV_JSONKEY[] = "BypassThresholdmV";
 static const char timeZone_JSONKEY[] = "timeZone";
@@ -28,6 +31,7 @@ static const char rs485databits_JSONKEY[] = "rs485databits";
 static const char rs485parity_JSONKEY[] = "rs485parity";
 static const char rs485stopbits_JSONKEY[] = "rs485stopbits";
 static const char language_JSONKEY[] = "language";
+static const char friendly_name_JSONKEY[] = "friendly_name";
 static const char mqtt_enabled_JSONKEY[] = "enabled";
 static const char mqtt_basic_cell_reporting_JSONKEY[] = "basiccellrpt";
 static const char mqtt_uri_JSONKEY[] = "uri";
@@ -41,10 +45,13 @@ static const char influxdb_orgid_JSONKEY[] = "org";
 static const char influxdb_serverurl_JSONKEY[] = "url";
 static const char influxdb_loggingFreqSeconds_JSONKEY[] = "logfreq";
 static const char protocol_JSONKEY[] = "protocol";
+// Key used by older firmware, still accepted when restoring a backup
+static const char canbusprotocol_JSONKEY[] = "canbusprotocol";
 static const char canbusinverter_JSONKEY[] = "canbusinverter";
 static const char canbusbaud_JSONKEY[] = "canbusbaud";
 static const char canbus_equipment_addr_JSONKEY[] = "canbusequip";
 static const char nominalbatcap_JSONKEY[] = "nominalbatcap";
+static const char nominalcellmv_JSONKEY[] = "nominalcellmv";
 static const char chargevolt_JSONKEY[] = "chargevolt";
 static const char chargecurrent_JSONKEY[] = "chargecurrent";
 static const char dischargecurrent_JSONKEY[] = "dischargecurrent";
@@ -114,6 +121,8 @@ static const char rulerelaydefault_NVSKEY[] = "rulerelaydef";
 static const char relaytype_NVSKEY[] = "relaytype";
 static const char graph_voltagehigh_NVSKEY[] = "g_voltagehigh";
 static const char graph_voltagelow_NVSKEY[] = "g_voltagelow";
+static const char tft_sleep_seconds_NVSKEY[] = "tft_sleep";
+static const char graph_labels_NVSKEY[] = "g_labels";
 static const char BypassOverTempShutdown_NVSKEY[] = "BypassOverTemp";
 static const char BypassThresholdmV_NVSKEY[] = "BypassThresmV";
 static const char timeZone_NVSKEY[] = "TZ";
@@ -129,10 +138,13 @@ static const char rs485databits_NVSKEY[] = "485databits";
 static const char rs485parity_NVSKEY[] = "485parity";
 static const char rs485stopbits_NVSKEY[] = "485stopbits";
 static const char protocol_NVSKEY[] = "protocol";
+// Key used by older firmware for the same setting, only read (migration)
+static const char canbusprotocol_NVSKEY[] = "canbusprotocol";
 static const char canbusinverter_NVSKEY[] = "canbusinverter";
 static const char canbusbaud_NVSKEY[] = "canbusbaud";
 static const char canbus_equipment_addr_NVSKEY[] = "canbusequip";
 static const char nominalbatcap_NVSKEY[] = "nominalbatcap";
+static const char nominalcellmv_NVSKEY[] = "nomcellmv";
 static const char chargevolt_NVSKEY[] = "cha_volt";
 static const char chargecurrent_NVSKEY[] = "cha_current";
 static const char dischargecurrent_NVSKEY[] = "dis_current";
@@ -161,6 +173,7 @@ static const char influxdb_loggingFreqSeconds_NVSKEY[] = "inflogFreq";
 static const char tileconfig_NVSKEY[] = "tileconfig";
 static const char ntpServer_NVSKEY[] = "ntpServer";
 static const char language_NVSKEY[] = "language";
+static const char friendly_name_NVSKEY[] = "friendly_name";
 static const char mqtt_uri_NVSKEY[] = "mqtt_uri";
 static const char mqtt_topic_NVSKEY[] = "mqtt_topic";
 static const char mqtt_username_NVSKEY[] = "mqtt_usern";
@@ -199,6 +212,9 @@ static const char soh_eol_capacity_NVSKEY[] = "soh_eol_cap";
 
 static const char soc_milliamphour_out_NVSKEY[] = "soc_mah_out";
 static const char soc_milliamphour_in_NVSKEY[] = "soc_mah_in";
+// Time of the last full charge (seconds since 1970) and the most mAh used since then
+static const char lastfullcharge_NVSKEY[] = "lastfullchg";
+static const char maxusedsincefull_NVSKEY[] = "maxusedmah";
 
 #define MACRO_NVSWRITE(VARNAME) writeSetting(nvs_handle, VARNAME##_NVSKEY, settings->VARNAME);
 #define MACRO_NVSWRITE_UINT8(VARNAME) writeSetting(nvs_handle, VARNAME##_NVSKEY, (uint8_t)settings->VARNAME);
@@ -385,10 +401,30 @@ bool GetStateOfCharge(uint32_t *in, uint32_t *out)
     return false;
 }
 
+/// @brief Reads the time of the last full charge and the most mAh used since then (saved with the state of charge)
+/// @return false if they have not been saved yet
+bool GetFullChargeInfo(uint32_t *lastFullChargeTime, uint32_t *maxUsedMilliAmpHour)
+{
+    const char *partname = "diybms-ctrl";
+    nvs_handle_t nvs_handle;
+    if (nvs_open(partname, NVS_READONLY, &nvs_handle) != ESP_OK)
+    {
+        return false;
+    }
+
+    auto ret1 = getSetting(nvs_handle, lastfullcharge_NVSKEY, lastFullChargeTime);
+    auto ret2 = getSetting(nvs_handle, maxusedsincefull_NVSKEY, maxUsedMilliAmpHour);
+    nvs_close(nvs_handle);
+    return ret1 && ret2;
+}
+
 /// @brief Stores the milliamp current values to allow restore of state of charge on power up
 /// @param in milliamp hours in
 /// @param out milliamp hours out
-void SaveStateOfCharge(uint32_t in, uint32_t out)
+/// @param fullChargeKnown true if a full charge has been seen, the values below are then saved as well
+/// @param lastFullChargeTime time of the last full charge, seconds since 1970 (0 = unknown)
+/// @param maxUsedMilliAmpHour most mAh taken out of the battery since the last full charge
+void SaveStateOfCharge(uint32_t in, uint32_t out, bool fullChargeKnown, uint32_t lastFullChargeTime, uint32_t maxUsedMilliAmpHour)
 {
     const char *partname = "diybms-ctrl";
     ESP_LOGI(TAG, "Write SoC to flash in=%u out=%u", in, out);
@@ -404,6 +440,11 @@ void SaveStateOfCharge(uint32_t in, uint32_t out)
         // Save settings
         writeSetting(nvs_handle, soc_milliamphour_in_NVSKEY, in);
         writeSetting(nvs_handle, soc_milliamphour_out_NVSKEY, out);
+        if (fullChargeKnown)
+        {
+            writeSetting(nvs_handle, lastfullcharge_NVSKEY, lastFullChargeTime);
+            writeSetting(nvs_handle, maxusedsincefull_NVSKEY, maxUsedMilliAmpHour);
+        }
 
         ESP_ERROR_CHECK(nvs_commit(nvs_handle));
         nvs_close(nvs_handle);
@@ -437,6 +478,8 @@ void SaveConfiguration(const diybms_eeprom_settings *settings)
 
         MACRO_NVSWRITE(graph_voltagehigh)
         MACRO_NVSWRITE(graph_voltagelow)
+        MACRO_NVSWRITE(tft_sleep_seconds)
+        MACRO_NVSWRITE(graph_labels)
         MACRO_NVSWRITE(BypassOverTempShutdown)
         MACRO_NVSWRITE(BypassThresholdmV)
         MACRO_NVSWRITE(timeZone)
@@ -475,6 +518,7 @@ void SaveConfiguration(const diybms_eeprom_settings *settings)
         MACRO_NVSWRITE(currentMonitoring_tempcompenabled)
 
         MACRO_NVSWRITE(nominalbatcap)
+        MACRO_NVSWRITE(nominalcellmv)
 
         MACRO_NVSWRITE(chargevolt)
         MACRO_NVSWRITE(chargecurrent)
@@ -507,6 +551,7 @@ void SaveConfiguration(const diybms_eeprom_settings *settings)
 
         MACRO_NVSWRITESTRING(ntpServer)
         MACRO_NVSWRITESTRING(language)
+        MACRO_NVSWRITESTRING(friendly_name)
         MACRO_NVSWRITESTRING(mqtt_uri)
         MACRO_NVSWRITESTRING(mqtt_topic)
         MACRO_NVSWRITESTRING(mqtt_username)
@@ -573,6 +618,8 @@ void LoadConfiguration(diybms_eeprom_settings *settings)
 
         MACRO_NVSREAD(graph_voltagehigh)
         MACRO_NVSREAD(graph_voltagelow)
+        MACRO_NVSREAD(tft_sleep_seconds)
+        MACRO_NVSREAD(graph_labels)
         MACRO_NVSREAD(BypassOverTempShutdown)
         MACRO_NVSREAD(BypassThresholdmV)
         MACRO_NVSREAD(timeZone)
@@ -605,12 +652,18 @@ void LoadConfiguration(diybms_eeprom_settings *settings)
         MACRO_NVSREAD_UINT8(rs485databits)
         MACRO_NVSREAD_UINT8(rs485parity)
         MACRO_NVSREAD_UINT8(rs485stopbits)
-        MACRO_NVSREAD_UINT8(protocol)
+        // Older firmware stored the protocol under the key "canbusprotocol" (same values), so
+        // migrate it when the new key does not exist yet.  It is saved under the new key next time.
+        if (!getSetting(nvs_handle, protocol_NVSKEY, (uint8_t *)&settings->protocol))
+        {
+            getSetting(nvs_handle, canbusprotocol_NVSKEY, (uint8_t *)&settings->protocol);
+        }
         MACRO_NVSREAD_UINT8(canbusinverter)
         MACRO_NVSREAD(canbusbaud)
 
         MACRO_NVSREAD_UINT8(canbus_equipment_addr)
         MACRO_NVSREAD(nominalbatcap)
+        MACRO_NVSREAD(nominalcellmv)
         MACRO_NVSREAD(chargevolt)
         MACRO_NVSREAD(chargecurrent)
         MACRO_NVSREAD(dischargecurrent)
@@ -643,6 +696,7 @@ void LoadConfiguration(diybms_eeprom_settings *settings)
 
         MACRO_NVSREADSTRING(ntpServer)
         MACRO_NVSREADSTRING(language)
+        MACRO_NVSREADSTRING(friendly_name)
         MACRO_NVSREADSTRING(mqtt_uri)
         MACRO_NVSREADSTRING(mqtt_topic)
         MACRO_NVSREADSTRING(mqtt_username)
@@ -688,6 +742,10 @@ void DefaultConfiguration(diybms_eeprom_settings *_myset)
     _myset->BypassThresholdmV = 4100;
     _myset->graph_voltagehigh = 4500;
     _myset->graph_voltagelow = 2750;
+    // TFT screen turns off after this many seconds without a touch
+    _myset->tft_sleep_seconds = 120;
+    // Automatic graph labels (hidden above 24 cells)
+    _myset->graph_labels = 0;
 
     // EEPROM settings are invalid so default configuration
     _myset->mqtt_enabled = false;
@@ -699,6 +757,7 @@ void DefaultConfiguration(diybms_eeprom_settings *_myset)
     _myset->canbus_equipment_addr = 0;
     _myset->canbusbaud = 500;
     _myset->nominalbatcap = 280;    // Scale 1
+    _myset->nominalcellmv = 3200;   // mV per cell (LFP)
     _myset->chargevolt = 565;       // Scale 0.1
     _myset->chargecurrent = 650;    // Scale 0.1
     _myset->dischargecurrent = 650; // Scale 0.1
@@ -754,6 +813,7 @@ void DefaultConfiguration(diybms_eeprom_settings *_myset)
     _myset->rs485stopbits = uart_stop_bits_t::UART_STOP_BITS_1;
 
     strncpy(_myset->language, "en", sizeof(_myset->language));
+    _myset->friendly_name[0] = 0;
 
     // Default to EMONPI default MQTT settings
     strncpy(_myset->mqtt_topic, "emon/diybms", sizeof(_myset->mqtt_topic));
@@ -772,9 +832,10 @@ void DefaultConfiguration(diybms_eeprom_settings *_myset)
     _myset->daylight = false;
     strncpy(_myset->ntpServer, "time.google.com", sizeof(_myset->ntpServer));
 
-    for (size_t x = 0; x < RELAY_TOTAL; x++)
+    // initialize defaults using range-based loops instead of index arithmetic
+    for (auto &relay : _myset->rulerelaydefault)
     {
-        _myset->rulerelaydefault[x] = RELAY_OFF;
+        relay = RELAY_OFF;
     }
 
     // Emergency stop
@@ -813,16 +874,16 @@ void DefaultConfiguration(diybms_eeprom_settings *_myset)
     {
         _myset->rulehysteresis[i] = _myset->rulevalue[i];
 
-        // Set all relays to don't care
-        for (size_t x = 0; x < RELAY_TOTAL; x++)
+        // Set all relays to don't care using range-based inner loop
+        for (auto &state : _myset->rulerelaystate[i])
         {
-            _myset->rulerelaystate[i][x] = RELAY_X;
+            state = RELAY_X;
         }
     }
 
-    for (size_t x = 0; x < RELAY_TOTAL; x++)
+    for (auto &t : _myset->relaytype)
     {
-        _myset->relaytype[x] = RELAY_STANDARD;
+        t = RELAY_STANDARD;
     }
 
     // Default which "tiles" are visible on the web gui
@@ -879,6 +940,7 @@ void SaveWIFI(const wifi_eeprom_settings *wifi)
         ESP_ERROR_CHECK(nvs_set_u32(nvs_handle, "DNS1", wifi->wifi_dns1));
         ESP_ERROR_CHECK(nvs_set_u32(nvs_handle, "DNS2", wifi->wifi_dns2));
         ESP_ERROR_CHECK(nvs_set_u8(nvs_handle, "MANUALCONFIG", wifi->manualConfig));
+        ESP_ERROR_CHECK(nvs_commit(nvs_handle));
         nvs_close(nvs_handle);
     }
 }
@@ -923,149 +985,137 @@ bool LoadWIFI(wifi_eeprom_settings *wifi)
     return result;
 }
 
+// helper that applies numeric and range limits
+static void enforceNumericLimits(diybms_eeprom_settings *settings, const diybms_eeprom_settings &defaults)
+{
+    // Bank and module counts are used as array indexes (per bank arrays, cmi[]), so they must be bounded
+    if (settings->totalNumberOfBanks < 1 || settings->totalNumberOfBanks > maximum_number_of_banks ||
+        settings->totalNumberOfSeriesModules < 1 ||
+        (uint16_t)settings->totalNumberOfBanks * settings->totalNumberOfSeriesModules > maximum_controller_cell_modules)
+    {
+        ESP_LOGE(TAG, "Invalid bank/module count (%u x %u), using defaults",
+                 settings->totalNumberOfBanks, settings->totalNumberOfSeriesModules);
+        settings->totalNumberOfBanks = defaults.totalNumberOfBanks;
+        settings->totalNumberOfSeriesModules = defaults.totalNumberOfSeriesModules;
+    }
+
+    if (settings->influxdb_loggingFreqSeconds < 5)
+        settings->influxdb_loggingFreqSeconds = defaults.influxdb_loggingFreqSeconds;
+
+    if (settings->rs485baudrate < 300)
+        settings->rs485baudrate = defaults.rs485baudrate;
+
+    if (settings->baudRate < 300)
+        settings->baudRate = defaults.baudRate;
+
+    if (settings->graph_voltagehigh > 5000 || settings->graph_voltagehigh < 2000)
+        settings->graph_voltagehigh = defaults.graph_voltagehigh;
+
+    if (settings->graph_voltagelow > settings->graph_voltagehigh)
+        settings->graph_voltagelow = 0;
+
+    if (settings->tft_sleep_seconds < 15)
+        settings->tft_sleep_seconds = defaults.tft_sleep_seconds;
+
+    if (settings->graph_labels > 2)
+        settings->graph_labels = defaults.graph_labels;
+
+    if (settings->cellmaxmv > settings->cellmaxspikemv)
+        settings->cellmaxmv = defaults.cellmaxmv;
+    if (settings->cellmaxmv < settings->cellminmv)
+        settings->cellmaxmv = settings->cellminmv;
+    if (settings->cellminmv > settings->cellmaxmv)
+        settings->cellminmv = settings->cellmaxmv;
+    if (settings->kneemv > settings->cellmaxmv || settings->kneemv > settings->cellmaxspikemv)
+        settings->kneemv = defaults.kneemv;
+
+    // sensitivity between 10 and 1000
+    if (settings->sensitivity < 10)
+        settings->sensitivity = 10;
+    else if (settings->sensitivity > 1000)
+        settings->sensitivity = 1000;
+
+    // Must be at least 1, zero causes a divide by zero in CalculateDynamicChargeCurrent
+    if (settings->current_value1 < 1)
+        settings->current_value1 = 1;
+    else if (settings->current_value1 > 1000)
+        settings->current_value1 = 1000;
+    if (settings->current_value2 > 1000)
+        settings->current_value2 = 1000;
+
+    if (settings->floatvoltage > settings->chargevolt)
+        settings->floatvoltage = settings->chargevolt;
+
+    // 24hr max
+    if (settings->absorptiontimer > 60 * 24)
+        settings->absorptiontimer = 60 * 24;
+    if (settings->floatvoltagetimer > 60 * 24)
+        settings->floatvoltagetimer = 60 * 24;
+
+    // SoC cannot be over 99%
+    if (settings->stateofchargeresumevalue > 99)
+        settings->stateofchargeresumevalue = 99;
+}
+
+
+static void ensurePulseRelaysOff(diybms_eeprom_settings *settings)
+{
+    // simply iterate by index since we need the parallel array index
+    for (size_t idx = 0; idx < RELAY_TOTAL; ++idx)
+    {
+        if (settings->relaytype[idx] == RelayType::RELAY_PULSE)
+        {
+            settings->rulerelaydefault[idx] = RelayState::RELAY_OFF;
+        }
+    }
+}
+
+static void adjustHysteresis(diybms_eeprom_settings *settings)
+{
+    static const std::array<Rule, 7> lower = {Rule::CurrentMonitorOverCurrentAmps,
+                                              Rule::ModuleOverVoltage,
+                                              Rule::ModuleOverTemperatureInternal,
+                                              Rule::ModuleOverTemperatureExternal,
+                                              Rule::CurrentMonitorOverVoltage,
+                                              Rule::BankOverVoltage,
+                                              Rule::BankRange};
+    for (auto idx : lower)
+    {
+        if (settings->rulehysteresis[idx] > settings->rulevalue[idx])
+        {
+            ESP_LOGI(TAG, "Fixed LOWER hysteresis %u from %i to %i", (uint8_t)idx,
+                     settings->rulehysteresis[idx], settings->rulevalue[idx]);
+            settings->rulehysteresis[idx] = settings->rulevalue[idx];
+        }
+    }
+
+    static const std::array<Rule, 7> greater = {Rule::ModuleUnderVoltage,
+                                                Rule::ModuleUnderTemperatureInternal,
+                                                Rule::ModuleUnderTemperatureExternal,
+                                                Rule::CurrentMonitorUnderVoltage,
+                                                Rule::BankUnderVoltage,
+                                                Rule::Timer2,
+                                                Rule::Timer1};
+    for (auto idx : greater)
+    {
+        if (settings->rulehysteresis[idx] < settings->rulevalue[idx])
+        {
+            ESP_LOGI(TAG, "Fixed GREATER hysteresis %u from %i to %i", (uint8_t)idx,
+                     settings->rulehysteresis[idx], settings->rulevalue[idx]);
+            settings->rulehysteresis[idx] = settings->rulevalue[idx];
+        }
+    }
+}
+
 // Validate configuration and force correction if needed.
 void ValidateConfiguration(diybms_eeprom_settings *settings)
 {
     diybms_eeprom_settings defaults;
     DefaultConfiguration(&defaults);
 
-    // Check its not zero
-    if (settings->influxdb_loggingFreqSeconds < 5)
-    {
-        settings->influxdb_loggingFreqSeconds = defaults.influxdb_loggingFreqSeconds;
-    }
-
-    if (settings->rs485baudrate < 300)
-    {
-        settings->rs485baudrate = defaults.rs485baudrate;
-    }
-
-    if (settings->baudRate < 300)
-    {
-        settings->baudRate = defaults.baudRate;
-    }
-
-    if (settings->graph_voltagehigh > 5000 || settings->graph_voltagehigh < 2000)
-    {
-        settings->graph_voltagehigh = defaults.graph_voltagehigh;
-    }
-
-    if (settings->graph_voltagelow > settings->graph_voltagehigh)
-    {
-        settings->graph_voltagelow = 0;
-    }
-
-    if (settings->cellmaxmv > settings->cellmaxspikemv)
-    {
-        settings->cellmaxmv = defaults.cellmaxmv;
-    }
-    if (settings->cellmaxmv < settings->cellminmv)
-    {
-        settings->cellmaxmv = settings->cellminmv;
-    }
-    if (settings->cellminmv > settings->cellmaxmv)
-    {
-        settings->cellminmv = settings->cellmaxmv;
-    }
-    if (settings->kneemv > settings->cellmaxmv || settings->kneemv > settings->cellmaxspikemv)
-    {
-        settings->kneemv = defaults.kneemv;
-    }
-
-    // Limit to 1
-    if (settings->sensitivity < 1 * 10)
-    {
-        settings->sensitivity = 1 * 10;
-    }
-    // Limit to 100
-    if (settings->sensitivity > 100 * 10)
-    {
-        settings->sensitivity = 100 * 10;
-    }
-
-    // Limit to 100
-    if (settings->current_value1 > 100 * 10)
-    {
-        settings->current_value1 = 100 * 10;
-    }
-    if (settings->current_value2 > 100 * 10)
-    {
-        settings->current_value2 = 100 * 10;
-    }
-
-    // Ensure that all PULSE relays default to OFF (pulse will only pulse on/off not off/on)
-    for (uint8_t i = 0; i < RELAY_TOTAL; i++)
-    {
-        if (settings->relaytype[i] == RelayType::RELAY_PULSE)
-        {
-            settings->rulerelaydefault[i] = RelayState::RELAY_OFF;
-        }
-    }
-
-    // Ensure trigger and reset (rulevalue and rulehysteresis) values make sense and
-    // the rulehysteresis value is either greater or lower than rulevalue as required.
-
-    // These rules expect the hysteresis (reset) value to be LOWER than the trigger value
-    const Rule hysteresis_lower[] = {Rule::CurrentMonitorOverCurrentAmps,
-                                     Rule::ModuleOverVoltage,
-                                     Rule::ModuleOverTemperatureInternal,
-                                     Rule::ModuleOverTemperatureExternal,
-                                     Rule::CurrentMonitorOverVoltage,
-                                     Rule::BankOverVoltage,
-                                     Rule::BankRange};
-
-    for (size_t i = 0; i < sizeof(hysteresis_lower); i++)
-    {
-        Rule index = hysteresis_lower[i];
-
-        if (settings->rulehysteresis[index] > settings->rulevalue[index])
-        {
-            ESP_LOGI(TAG, "Fixed LOWER hysteresis %u from %i to %i", (uint8_t)index, settings->rulehysteresis[index], settings->rulevalue[index]);
-            settings->rulehysteresis[index] = settings->rulevalue[index];
-        }
-    }
-
-    // These rules expect the hysteresis (reset) value to be GREATER than the trigger value
-    const Rule hysteresis_greater[] = {Rule::ModuleUnderVoltage,
-                                       Rule::ModuleUnderTemperatureInternal,
-                                       Rule::ModuleUnderTemperatureExternal,
-                                       Rule::CurrentMonitorUnderVoltage,
-                                       Rule::BankUnderVoltage,
-                                       Rule::Timer2,
-                                       Rule::Timer1};
-
-    for (size_t i = 0; i < sizeof(hysteresis_greater); i++)
-    {
-        Rule index = hysteresis_greater[i];
-
-        if (settings->rulehysteresis[index] < settings->rulevalue[index])
-        {
-            ESP_LOGI(TAG, "Fixed GREATER hysteresis %u from %i to %i", (uint8_t)index, settings->rulehysteresis[index], settings->rulevalue[index]);
-            settings->rulehysteresis[index] = settings->rulevalue[index];
-        }
-    }
-
-    // 24hr max
-    if (settings->absorptiontimer > 60 * 24)
-    {
-        settings->absorptiontimer = settings->absorptiontimer;
-    }
-    if (settings->floatvoltagetimer > 60 * 24)
-    {
-        settings->floatvoltagetimer = settings->floatvoltagetimer;
-    }
-
-    // Float voltage must be equal or below charge voltage
-    if (settings->floatvoltage > settings->chargevolt)
-    {
-        settings->floatvoltage = settings->chargevolt;
-    }
-
-    // SoC cannot be over 99%
-    if (settings->stateofchargeresumevalue > 99)
-    {
-        settings->stateofchargeresumevalue = settings->stateofchargeresumevalue;
-    }
+    enforceNumericLimits(settings, defaults);
+    ensurePulseRelaysOff(settings);
+    adjustHysteresis(settings);
 }
 
 // Builds up a JSON document which mirrors the parameters inside "diybms_eeprom_settings"
@@ -1079,6 +1129,8 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
     root[interpacketgap_JSONKEY] = settings->interpacketgap;
     root[graph_voltagehigh_JSONKEY] = settings->graph_voltagehigh;
     root[graph_voltagelow_JSONKEY] = settings->graph_voltagelow;
+    root[tft_sleep_seconds_JSONKEY] = settings->tft_sleep_seconds;
+    root[graph_labels_JSONKEY] = settings->graph_labels;
     root[BypassOverTempShutdown_JSONKEY] = settings->BypassOverTempShutdown;
     root[BypassThresholdmV_JSONKEY] = settings->BypassThresholdmV;
     root[timeZone_JSONKEY] = settings->timeZone;
@@ -1113,6 +1165,7 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
     root[rs485parity_JSONKEY] = settings->rs485parity;
     root[rs485stopbits_JSONKEY] = settings->rs485stopbits;
     root[language_JSONKEY] = settings->language;
+    root[friendly_name_JSONKEY] = settings->friendly_name;
 
     root[homeassist_apikey_JSONKEY] = settings->homeassist_apikey;
 
@@ -1134,9 +1187,9 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
 
     JsonObject outputs = root["outputs"].to<JsonObject>();
     JsonArray d = outputs["default"].to<JsonArray>();
-    ;
+    
     JsonArray t = outputs["type"].to<JsonArray>();
-    ;
+    
     for (uint8_t i = 0; i < RELAY_TOTAL; i++)
     {
         d.add(settings->rulerelaydefault[i]);
@@ -1153,7 +1206,7 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
         {
             // Map enum to string so when this file is re-imported we are not locked to specific index offsets
             // which may no longer map to the correct rule
-            elementName = String(Rules::RuleTextDescription.at(rr).c_str());
+            elementName = String(Rules::RuleTextDescription.at(rr));
         }
         else
         {
@@ -1166,10 +1219,10 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
         state["hysteresis"] = settings->rulehysteresis[rr];
 
         JsonArray relaystate = state["state"].to<JsonArray>();
-        ;
-        for (uint8_t rt = 0; rt < RELAY_TOTAL; rt++)
+        // iterate over the fixed-size relay state array rather than using indices
+        for (auto s : settings->rulerelaystate[rr])
         {
-            relaystate.add(settings->rulerelaystate[rr][rt]);
+            relaystate.add(s);
         }
     } // end for
 
@@ -1178,6 +1231,7 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
     root[canbusbaud_JSONKEY] = settings->canbusbaud;
     root[canbus_equipment_addr_JSONKEY] = settings->canbus_equipment_addr;
     root[nominalbatcap_JSONKEY] = settings->nominalbatcap;
+    root[nominalcellmv_JSONKEY] = settings->nominalcellmv;
 
     root[chargevolt_JSONKEY] = settings->chargevolt;
     root[chargecurrent_JSONKEY] = settings->chargecurrent;
@@ -1209,9 +1263,9 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
     root[stateofchargeresumevalue_JSONKEY] = settings->stateofchargeresumevalue;
 
     JsonArray tv = root["tilevisibility"].to<JsonArray>();
-    for (uint8_t i = 0; i < sizeof(settings->tileconfig) / sizeof(uint16_t); i++)
+    for (auto tile : settings->tileconfig)
     {
-        tv.add(settings->tileconfig[i]);
+        tv.add(tile);
     }
 
     // wifi["password"] = DIYBMSSoftAP::Config().wifi_passphrase;
@@ -1223,12 +1277,230 @@ void GenerateSettingsJSONDocument(JsonDocument &doc, diybms_eeprom_settings *set
 
 }
 
+// Copy a JSON string into a fixed size buffer, always null terminated.
+// Keeps the existing (default) value when the key is missing or not a string.
+static void copyJsonString(char *dest, size_t destSize, JsonVariantConst value)
+{
+    if (value.is<const char *>())
+    {
+        strlcpy(dest, value.as<const char *>(), destSize);
+    }
+}
+
+// helpers for JSONToSettings to keep complexity low
+static void applyBasicSettings(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    settings->totalNumberOfBanks = root[totalNumberOfBanks_JSONKEY] | settings->totalNumberOfBanks;
+    settings->totalNumberOfSeriesModules = root[totalNumberOfSeriesModules_JSONKEY] | settings->totalNumberOfSeriesModules;
+    settings->baudRate = root[baudRate_JSONKEY] | settings->baudRate;
+    settings->interpacketgap = root[interpacketgap_JSONKEY] | settings->interpacketgap;
+
+    settings->graph_voltagehigh = root[graph_voltagehigh_JSONKEY] | settings->graph_voltagehigh;
+    settings->graph_voltagelow = root[graph_voltagelow_JSONKEY] | settings->graph_voltagelow;
+    // Older backups do not have this key, so keep the default
+    settings->tft_sleep_seconds = root[tft_sleep_seconds_JSONKEY] | settings->tft_sleep_seconds;
+    settings->graph_labels = root[graph_labels_JSONKEY] | settings->graph_labels;
+
+    settings->BypassOverTempShutdown = root[BypassOverTempShutdown_JSONKEY] | settings->BypassOverTempShutdown;
+    settings->BypassThresholdmV = root[BypassThresholdmV_JSONKEY] | settings->BypassThresholdmV;
+
+    settings->timeZone = root[timeZone_JSONKEY] | settings->timeZone;
+    settings->minutesTimeZone = root[minutesTimeZone_JSONKEY] | settings->minutesTimeZone;
+    settings->daylight = root[daylight_JSONKEY] | settings->daylight;
+    copyJsonString(settings->ntpServer, sizeof(settings->ntpServer), root[ntpServer_JSONKEY]);
+
+    settings->loggingEnabled = root[loggingEnabled_JSONKEY] | settings->loggingEnabled;
+    settings->loggingFrequencySeconds = root[loggingFrequencySeconds_JSONKEY] | settings->loggingFrequencySeconds;
+
+    settings->currentMonitoringEnabled = root[currentMonitoringEnabled_JSONKEY] | settings->currentMonitoringEnabled;
+    settings->currentMonitoringModBusAddress = root[currentMonitoringModBusAddress_JSONKEY] | settings->currentMonitoringModBusAddress;
+
+    settings->currentMonitoringDevice = (CurrentMonitorDevice)(root[currentMonitoringDevice_JSONKEY] | (uint8_t)settings->currentMonitoringDevice);
+    settings->currentMonitoring_shuntmv = root[currentMonitoring_shuntmv_JSONKEY] | settings->currentMonitoring_shuntmv;
+    settings->currentMonitoring_shuntmaxcur = root[currentMonitoring_shuntmaxcur_JSONKEY] | settings->currentMonitoring_shuntmaxcur;
+    settings->currentMonitoring_batterycapacity = root[currentMonitoring_batterycapacity_JSONKEY] | settings->currentMonitoring_batterycapacity;
+    settings->currentMonitoring_fullchargevolt = root[currentMonitoring_fullchargevolt_JSONKEY] | settings->currentMonitoring_fullchargevolt;
+    settings->currentMonitoring_tailcurrent = root[currentMonitoring_tailcurrent_JSONKEY] | settings->currentMonitoring_tailcurrent;
+    settings->currentMonitoring_chargeefficiency = root[currentMonitoring_chargeefficiency_JSONKEY] | settings->currentMonitoring_chargeefficiency;
+    settings->currentMonitoring_shuntcal = root[currentMonitoring_shuntcal_JSONKEY] | settings->currentMonitoring_shuntcal;
+    settings->currentMonitoring_temperaturelimit = root[currentMonitoring_temperaturelimit_JSONKEY] | settings->currentMonitoring_temperaturelimit;
+    settings->currentMonitoring_overvoltagelimit = root[currentMonitoring_overvoltagelimit_JSONKEY] | settings->currentMonitoring_overvoltagelimit;
+    settings->currentMonitoring_undervoltagelimit = root[currentMonitoring_undervoltagelimit_JSONKEY] | settings->currentMonitoring_undervoltagelimit;
+    settings->currentMonitoring_overcurrentlimit = root[currentMonitoring_overcurrentlimit_JSONKEY] | settings->currentMonitoring_overcurrentlimit;
+    settings->currentMonitoring_undercurrentlimit = root[currentMonitoring_undercurrentlimit_JSONKEY] | settings->currentMonitoring_undercurrentlimit;
+    settings->currentMonitoring_overpowerlimit = root[currentMonitoring_overpowerlimit_JSONKEY] | settings->currentMonitoring_overpowerlimit;
+    settings->currentMonitoring_shunttempcoefficient = root[currentMonitoring_shunttempcoefficient_JSONKEY] | settings->currentMonitoring_shunttempcoefficient;
+    settings->currentMonitoring_tempcompenabled = root[currentMonitoring_tempcompenabled_JSONKEY] | settings->currentMonitoring_tempcompenabled;
+
+    settings->rs485baudrate = root[rs485baudrate_JSONKEY] | settings->rs485baudrate;
+    settings->rs485databits = (uart_word_length_t)(root[rs485databits_JSONKEY] | (int)settings->rs485databits);
+    settings->rs485parity = (uart_parity_t)(root[rs485parity_JSONKEY] | (int)settings->rs485parity);
+    settings->rs485stopbits = (uart_stop_bits_t)(root[rs485stopbits_JSONKEY] | (int)settings->rs485stopbits);
+
+    copyJsonString(settings->language, sizeof(settings->language), root[language_JSONKEY]);
+    copyJsonString(settings->friendly_name, sizeof(settings->friendly_name), root[friendly_name_JSONKEY]);
+
+    // Older backups used the key "canbusprotocol"
+    {
+        const uint8_t legacyProtocol = root[canbusprotocol_JSONKEY] | (uint8_t)settings->protocol;
+        settings->protocol = (ProtocolEmulation)(root[protocol_JSONKEY] | legacyProtocol);
+    }
+    settings->canbusinverter = (CanBusInverter)(root[canbusinverter_JSONKEY] | (uint8_t)settings->canbusinverter);
+    settings->canbusbaud = root[canbusbaud_JSONKEY] | settings->canbusbaud;
+    settings->canbus_equipment_addr = root[canbus_equipment_addr_JSONKEY] | settings->canbus_equipment_addr;
+    settings->nominalbatcap = root[nominalbatcap_JSONKEY] | settings->nominalbatcap;
+    settings->nominalcellmv = root[nominalcellmv_JSONKEY] | 3200;
+    settings->chargevolt = root[chargevolt_JSONKEY] | settings->chargevolt;
+    settings->chargecurrent = root[chargecurrent_JSONKEY] | settings->chargecurrent;
+    settings->dischargecurrent = root[dischargecurrent_JSONKEY] | settings->dischargecurrent;
+    settings->dischargevolt = root[dischargevolt_JSONKEY] | settings->dischargevolt;
+    settings->chargetemplow = root[chargetemplow_JSONKEY] | settings->chargetemplow;
+    settings->chargetemphigh = root[chargetemphigh_JSONKEY] | settings->chargetemphigh;
+    settings->dischargetemplow = root[dischargetemplow_JSONKEY] | settings->dischargetemplow;
+    settings->dischargetemphigh = root[dischargetemphigh_JSONKEY] | settings->dischargetemphigh;
+    settings->stopchargebalance = root[stopchargebalance_JSONKEY] | settings->stopchargebalance;
+    settings->socoverride = root[socoverride_JSONKEY] | settings->socoverride;
+    settings->socforcelow = root[socforcelow_JSONKEY] | settings->socforcelow;
+    settings->dynamiccharge = root[dynamiccharge_JSONKEY] | settings->dynamiccharge;
+    settings->preventdischarge = root[preventdischarge_JSONKEY] | settings->preventdischarge;
+    settings->preventcharging = root[preventcharging_JSONKEY] | settings->preventcharging;
+    settings->cellminmv = root[cellminmv_JSONKEY] | settings->cellminmv;
+    settings->cellmaxmv = root[cellmaxmv_JSONKEY] | settings->cellmaxmv;
+    settings->kneemv = root[kneemv_JSONKEY] | settings->kneemv;
+    settings->cellmaxspikemv = root[cellmaxspikemv_JSONKEY] | settings->cellmaxspikemv;
+    settings->sensitivity = root[sensitivity_JSONKEY] | settings->sensitivity;
+    settings->current_value1 = root[current_value1_JSONKEY] | settings->current_value1;
+    settings->current_value2 = root[current_value2_JSONKEY] | settings->current_value2;
+
+    settings->absorptiontimer = root[absorptiontimer_JSONKEY] | settings->absorptiontimer;
+    settings->floatvoltage = root[floatvoltage_JSONKEY] | settings->floatvoltage;
+    settings->floatvoltagetimer = root[floatvoltagetimer_JSONKEY] | settings->floatvoltagetimer;
+    settings->stateofchargeresumevalue = root[stateofchargeresumevalue_JSONKEY] | settings->stateofchargeresumevalue;
+
+    settings->soh_total_milliamphour_out = root[soh_total_milliamphour_out_JSONKEY] | settings->soh_total_milliamphour_out;
+    settings->soh_total_milliamphour_in = root[soh_total_milliamphour_in_JSONKEY] | settings->soh_total_milliamphour_in;
+    settings->soh_lifetime_battery_cycles = root[soh_lifetime_battery_cycles_JSONKEY] | settings->soh_lifetime_battery_cycles;
+    settings->soh_eol_capacity = root[soh_eol_capacity_JSONKEY] | settings->soh_eol_capacity;
+
+    copyJsonString(settings->homeassist_apikey, sizeof(settings->homeassist_apikey), root[homeassist_apikey_JSONKEY]);
+}
+
+static void applyMqttSettings(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    JsonObject mqtt = root["mqtt"];
+    if (mqtt.isNull())
+        return;
+
+    settings->mqtt_enabled = mqtt[mqtt_enabled_JSONKEY];
+    settings->mqtt_basic_cell_reporting = mqtt[mqtt_basic_cell_reporting_JSONKEY];
+    copyJsonString(settings->mqtt_uri, sizeof(settings->mqtt_uri), mqtt[mqtt_uri_JSONKEY]);
+    copyJsonString(settings->mqtt_topic, sizeof(settings->mqtt_topic), mqtt[mqtt_topic_JSONKEY]);
+    copyJsonString(settings->mqtt_username, sizeof(settings->mqtt_username), mqtt[mqtt_username_JSONKEY]);
+    copyJsonString(settings->mqtt_password, sizeof(settings->mqtt_password), mqtt[mqtt_password_JSONKEY]);
+}
+
+static void applyInfluxdbSettings(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    JsonObject influxdb = root["influxdb"];
+    if (influxdb.isNull())
+        return;
+
+    settings->influxdb_enabled = influxdb[influxdb_enabled_JSONKEY];
+    copyJsonString(settings->influxdb_apitoken, sizeof(settings->influxdb_apitoken), influxdb[influxdb_apitoken_JSONKEY]);
+    copyJsonString(settings->influxdb_databasebucket, sizeof(settings->influxdb_databasebucket), influxdb[influxdb_databasebucket_JSONKEY]);
+    copyJsonString(settings->influxdb_orgid, sizeof(settings->influxdb_orgid), influxdb[influxdb_orgid_JSONKEY]);
+    copyJsonString(settings->influxdb_serverurl, sizeof(settings->influxdb_serverurl), influxdb[influxdb_serverurl_JSONKEY]);
+    settings->influxdb_loggingFreqSeconds = influxdb[influxdb_loggingFreqSeconds_JSONKEY];
+}
+
+static void applyOutputsSettings(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    JsonObject outputs = root["outputs"];
+    if (outputs.isNull())
+        return;
+
+    JsonArray d = outputs["default"].as<JsonArray>();
+    uint8_t i = 0;
+    for (JsonVariant v : d)
+    {
+        settings->rulerelaydefault[i] = (RelayState)v.as<uint8_t>();
+        if (++i >= RELAY_TOTAL) break;
+    }
+
+    JsonArray t = outputs["type"].as<JsonArray>();
+    i = 0;
+    for (JsonVariant v : t)
+    {
+        settings->relaytype[i] = (RelayType)v.as<uint8_t>();
+        if (++i >= RELAY_TOTAL) break;
+    }
+}
+
+static void applyRulesSettings(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    JsonObject rules = root["rules"];
+    if (rules.isNull())
+        return;
+
+    for (JsonPair kv : rules)
+    {
+        const char *key = kv.key().c_str();
+        // find the rule number by comparing against the description array
+        {
+            auto it = std::find_if(Rules::RuleTextDescription.begin(),
+                                   Rules::RuleTextDescription.end(),
+                                   [key](const char *desc) { return strcmp(desc, key) == 0; });
+            if (it != Rules::RuleTextDescription.end())
+            {
+                size_t rulenumber = std::distance(Rules::RuleTextDescription.begin(), it);
+
+                JsonVariant v = kv.value();
+                settings->rulevalue[rulenumber] = v["value"].as<int32_t>();
+                settings->rulehysteresis[rulenumber] = v["hysteresis"].as<int32_t>();
+                JsonArray states = v["state"].as<JsonArray>();
+
+                ESP_LOGI(TAG, "Matched to rule %u:%s, value=%i,hysteresis=%i", rulenumber,
+                         Rules::RuleTextDescription.at(rulenumber),
+                         settings->rulevalue[rulenumber],
+                         settings->rulehysteresis[rulenumber]);
+
+                uint8_t i = 0;
+                for (JsonVariant x : states)
+                {
+                    settings->rulerelaystate[rulenumber][i] = (RelayState)x.as<uint8_t>();
+                    if (++i >= RELAY_TOTAL) break;
+                }
+            }
+        }
+    }
+}
+
+static void applyTileVisibility(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    size_t i = 0;
+    for (JsonVariant v : root["tilevisibility"].as<JsonArray>())
+    {
+        if (i >= sizeof(settings->tileconfig) / sizeof(settings->tileconfig[0]))
+            break;
+        settings->tileconfig[i++] = v.as<uint16_t>();
+    }
+}
+
+static void applyNestedObjects(const JsonObject &root, diybms_eeprom_settings *settings)
+{
+    applyMqttSettings(root, settings);
+    applyInfluxdbSettings(root, settings);
+    applyOutputsSettings(root, settings);
+    applyRulesSettings(root, settings);
+    applyTileVisibility(root, settings);
+}
+
 void JSONToSettings(JsonDocument &doc, diybms_eeprom_settings *settings)
 {
     // Use defaults to populate the settings, just in case we are missing values from the JSON
     DefaultConfiguration(settings);
 
-    if (!doc.containsKey("diybms_settings"))
+    if (!doc["diybms_settings"].is<JsonObject>())
     {
         // Wrong document type - quit...
         return;
@@ -1236,184 +1508,6 @@ void JSONToSettings(JsonDocument &doc, diybms_eeprom_settings *settings)
 
     JsonObject root = doc["diybms_settings"];
 
-    settings->totalNumberOfBanks = root[totalNumberOfBanks_JSONKEY];
-    settings->totalNumberOfSeriesModules = root[totalNumberOfSeriesModules_JSONKEY];
-    settings->baudRate = root[baudRate_JSONKEY];
-    settings->interpacketgap = root[interpacketgap_JSONKEY];
-
-    settings->graph_voltagehigh = root[graph_voltagehigh_JSONKEY];
-    settings->graph_voltagelow = root[graph_voltagelow_JSONKEY];
-
-    settings->BypassOverTempShutdown = root[BypassOverTempShutdown_JSONKEY];
-    settings->BypassThresholdmV = root[BypassThresholdmV_JSONKEY];
-
-    settings->timeZone = root[timeZone_JSONKEY];
-    settings->minutesTimeZone = root[minutesTimeZone_JSONKEY];
-    settings->daylight = root[daylight_JSONKEY];
-    strncpy(settings->ntpServer, root[ntpServer_JSONKEY].as<String>().c_str(), sizeof(settings->ntpServer));
-
-    settings->loggingEnabled = root[loggingEnabled_JSONKEY];
-    settings->loggingFrequencySeconds = root[loggingFrequencySeconds_JSONKEY];
-
-    settings->currentMonitoringEnabled = root[currentMonitoringEnabled_JSONKEY];
-    settings->currentMonitoringModBusAddress = root[currentMonitoringModBusAddress_JSONKEY];
-
-    settings->currentMonitoringDevice = (CurrentMonitorDevice)(uint8_t)root[currentMonitoringDevice_JSONKEY];
-    settings->currentMonitoring_shuntmv = root[currentMonitoring_shuntmv_JSONKEY];
-    settings->currentMonitoring_shuntmaxcur = root[currentMonitoring_shuntmaxcur_JSONKEY];
-    settings->currentMonitoring_batterycapacity = root[currentMonitoring_batterycapacity_JSONKEY];
-    settings->currentMonitoring_fullchargevolt = root[currentMonitoring_fullchargevolt_JSONKEY];
-    settings->currentMonitoring_tailcurrent = root[currentMonitoring_tailcurrent_JSONKEY];
-    settings->currentMonitoring_chargeefficiency = root[currentMonitoring_chargeefficiency_JSONKEY];
-    settings->currentMonitoring_shuntcal = root[currentMonitoring_shuntcal_JSONKEY];
-    settings->currentMonitoring_temperaturelimit = root[currentMonitoring_temperaturelimit_JSONKEY];
-    settings->currentMonitoring_overvoltagelimit = root[currentMonitoring_overvoltagelimit_JSONKEY];
-    settings->currentMonitoring_undervoltagelimit = root[currentMonitoring_undervoltagelimit_JSONKEY];
-    settings->currentMonitoring_overcurrentlimit = root[currentMonitoring_overcurrentlimit_JSONKEY];
-    settings->currentMonitoring_undercurrentlimit = root[currentMonitoring_undercurrentlimit_JSONKEY];
-    settings->currentMonitoring_overpowerlimit = root[currentMonitoring_overpowerlimit_JSONKEY];
-    settings->currentMonitoring_shunttempcoefficient = root[currentMonitoring_shunttempcoefficient_JSONKEY];
-    settings->currentMonitoring_tempcompenabled = root[currentMonitoring_tempcompenabled_JSONKEY];
-
-    settings->rs485baudrate = root[rs485baudrate_JSONKEY];
-    settings->rs485databits = root[rs485databits_JSONKEY];
-    settings->rs485parity = root[rs485parity_JSONKEY];
-    settings->rs485stopbits = root[rs485stopbits_JSONKEY];
-
-    strncpy(settings->language, root[language_JSONKEY].as<String>().c_str(), sizeof(settings->language));
-
-    settings->protocol = (ProtocolEmulation)root[protocol_JSONKEY];
-    settings->canbusinverter = (CanBusInverter)root[canbusinverter_JSONKEY];
-    settings->canbusbaud = root[canbusbaud_JSONKEY];
-    settings->canbus_equipment_addr = root[canbus_equipment_addr_JSONKEY];
-    settings->nominalbatcap = root[nominalbatcap_JSONKEY];
-    settings->chargevolt = root[chargevolt_JSONKEY];
-    settings->chargecurrent = root[chargecurrent_JSONKEY];
-    settings->dischargecurrent = root[dischargecurrent_JSONKEY];
-    settings->dischargevolt = root[dischargevolt_JSONKEY];
-    settings->chargetemplow = root[chargetemplow_JSONKEY];
-    settings->chargetemphigh = root[chargetemphigh_JSONKEY];
-    settings->dischargetemplow = root[dischargetemplow_JSONKEY];
-    settings->dischargetemphigh = root[dischargetemphigh_JSONKEY];
-    settings->stopchargebalance = root[stopchargebalance_JSONKEY];
-    settings->socoverride = root[socoverride_JSONKEY];
-    settings->socforcelow = root[socforcelow_JSONKEY];
-    settings->dynamiccharge = root[dynamiccharge_JSONKEY];
-    settings->preventdischarge = root[preventdischarge_JSONKEY];
-    settings->preventcharging = root[preventcharging_JSONKEY];
-    settings->cellminmv = root[cellminmv_JSONKEY];
-    settings->cellmaxmv = root[cellmaxmv_JSONKEY];
-    settings->kneemv = root[kneemv_JSONKEY];
-    settings->cellmaxspikemv = root[cellmaxspikemv_JSONKEY];
-    settings->sensitivity = root[sensitivity_JSONKEY];
-    settings->current_value1 = root[current_value1_JSONKEY];
-    settings->current_value2 = root[current_value2_JSONKEY];
-
-    settings->absorptiontimer = root[absorptiontimer_JSONKEY];
-    settings->floatvoltage = root[floatvoltage_JSONKEY];
-    settings->floatvoltagetimer = root[floatvoltagetimer_JSONKEY];
-    settings->stateofchargeresumevalue = root[stateofchargeresumevalue_JSONKEY];
-
-    settings->soh_total_milliamphour_out = root[soh_total_milliamphour_out_JSONKEY];
-    settings->soh_total_milliamphour_in = root[soh_total_milliamphour_in_JSONKEY];
-    settings->soh_lifetime_battery_cycles = root[soh_lifetime_battery_cycles_JSONKEY];
-    settings->soh_eol_capacity=root[soh_eol_capacity_JSONKEY];
-
-
-    strncpy(settings->homeassist_apikey, root[homeassist_apikey_JSONKEY].as<String>().c_str(), sizeof(settings->homeassist_apikey));
-
-    JsonObject mqtt = root["mqtt"];
-    if (!mqtt.isNull())
-    {
-        settings->mqtt_enabled = mqtt[mqtt_enabled_JSONKEY];
-        settings->mqtt_basic_cell_reporting = mqtt[mqtt_basic_cell_reporting_JSONKEY];
-        strncpy(settings->mqtt_uri, mqtt[mqtt_uri_JSONKEY].as<String>().c_str(), sizeof(settings->mqtt_uri));
-        strncpy(settings->mqtt_topic, mqtt[mqtt_topic_JSONKEY].as<String>().c_str(), sizeof(settings->mqtt_topic));
-        strncpy(settings->mqtt_username, mqtt[mqtt_username_JSONKEY].as<String>().c_str(), sizeof(settings->mqtt_username));
-        strncpy(settings->mqtt_password, mqtt[mqtt_password_JSONKEY].as<String>().c_str(), sizeof(settings->mqtt_password));
-    }
-
-    JsonObject influxdb = root["influxdb"];
-    if (!influxdb.isNull())
-    {
-        settings->influxdb_enabled = influxdb[influxdb_enabled_JSONKEY];
-        strncpy(settings->influxdb_apitoken, influxdb[influxdb_apitoken_JSONKEY].as<String>().c_str(), sizeof(settings->influxdb_apitoken));
-        strncpy(settings->influxdb_databasebucket, influxdb[influxdb_databasebucket_JSONKEY].as<String>().c_str(), sizeof(settings->influxdb_databasebucket));
-        strncpy(settings->influxdb_orgid, influxdb[influxdb_orgid_JSONKEY].as<String>().c_str(), sizeof(settings->influxdb_orgid));
-        strncpy(settings->influxdb_serverurl, influxdb[influxdb_serverurl_JSONKEY].as<String>().c_str(), sizeof(settings->influxdb_serverurl));
-        settings->influxdb_loggingFreqSeconds = influxdb[influxdb_loggingFreqSeconds_JSONKEY];
-    }
-
-    JsonObject outputs = root["outputs"];
-    if (!outputs.isNull())
-    {
-        JsonArray d = outputs["default"].as<JsonArray>();
-
-        uint8_t i = 0;
-        for (JsonVariant v : d)
-        {
-            settings->rulerelaydefault[i] = (RelayState)v.as<uint8_t>();
-            // ESP_LOGI(TAG, "relay default %u=%u", i, myset.rulerelaydefault[i]);
-            i++;
-
-            if (i > RELAY_TOTAL)
-            {
-                break;
-            }
-        }
-
-        JsonArray t = outputs["type"].as<JsonArray>();
-        i = 0;
-        for (JsonVariant v : t)
-        {
-            settings->relaytype[i] = (RelayType)v.as<uint8_t>();
-            // ESP_LOGI(TAG, "relay type %u=%u", i, myset.relaytype[i]);
-            i++;
-            if (i > RELAY_TOTAL)
-            {
-                break;
-            }
-        }
-    }
-
-    JsonObject rules = root["rules"];
-    if (!rules.isNull())
-    {
-        for (JsonPair kv : rules)
-        {
-            for (size_t rulenumber = 0; rulenumber <= MAXIMUM_RuleNumber; rulenumber++)
-            {
-                if (Rules::RuleTextDescription.at(rulenumber).compare(kv.key().c_str()) == 0)
-                {
-                    JsonVariant v = kv.value();
-                    settings->rulevalue[rulenumber] = v["value"].as<int32_t>();
-                    settings->rulehysteresis[rulenumber] = v["hysteresis"].as<int32_t>();
-                    JsonArray states = v["state"].as<JsonArray>();
-
-                    ESP_LOGI(TAG, "Matched to rule %u:%s, value=%i,hysteresis=%i", rulenumber, Rules::RuleTextDescription.at(rulenumber).c_str(), settings->rulevalue[rulenumber], settings->rulehysteresis[rulenumber]);
-
-                    uint8_t i = 0;
-                    for (JsonVariant x : states)
-                    {
-                        settings->rulerelaystate[rulenumber][i] = (RelayState)x.as<uint8_t>();
-                        // ESP_LOGI(TAG, "rulerelaystate %u", myset.rulerelaystate[rulenumber][i]);
-                        i++;
-                        if (i > RELAY_TOTAL)
-                        {
-                            break;
-                        }
-                    }
-
-                    break;
-                }
-            }
-        }
-    }
-
-    uint8_t i = 0;
-    for (JsonVariant v : root["tilevisibility"].as<JsonArray>())
-    {
-        // Need to check for over flow of tileconfig array
-        settings->tileconfig[i] = v.as<uint16_t>();
-    }
+    applyBasicSettings(root, settings);
+    applyNestedObjects(root, settings);
 }

@@ -10,10 +10,10 @@ jobs:
   job_build_modulecode:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Cache pio
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/pip
@@ -21,7 +21,7 @@ jobs:
           key: ${{ runner.os }}-pio
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -90,7 +90,7 @@ jobs:
           cp ./ESP32BoardTest/.pio/build/esp32-devkitc/diybms_boardtest_espressif32_esp32-devkitc.bin ~/OUTPUT/ControllerBoardTest/
 
       - name: Publish Artifacts 1
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: DIYBMS-Compiled
           path: ~/OUTPUT
@@ -101,7 +101,7 @@ jobs:
     needs: [job_build_modulecode]
     steps:
       - name: Download artifact DIYBMS-Compiled
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: DIYBMS-Compiled
 
@@ -128,7 +128,7 @@ jobs:
         run: mv release.zip release_${{ env.dt }}.zip
 
       - name: Publish Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: DIYBMS-Release-Artifact-${{ env.dt }}
           path: |

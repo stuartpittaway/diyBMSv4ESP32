@@ -18,6 +18,8 @@ static constexpr const char *const TAG = "diybms-pylon";
 // 0x351 – Battery voltage + current limits
 void pylon_message_351()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data351
   {
     uint16_t battery_charge_voltage;
@@ -72,11 +74,15 @@ void pylon_message_351()
     data.battery_discharge_current_limit = mysettings.dischargecurrent;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x351, (uint8_t *)&data, sizeof(data351));
 }
 // 0x355 – 1A 00 64 00 – State of Health (SOH) / State of Charge (SOC)
 void pylon_message_355()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   if (_controller_state != ControllerState::Running)
     return;
 
@@ -96,6 +102,8 @@ void pylon_message_355()
     //  2 SOH value un16 1 %
     data.stateofhealthvalue = (uint16_t)(trunc(mysettings.soh_percent));
 
+    // Release the shared data lock before transmitting, CAN can block
+    data_lock.unlock();
     send_canbus_message(0x355, (uint8_t *)&data, sizeof(data355));
   }
 }
@@ -103,6 +111,8 @@ void pylon_message_355()
 // 0x359 – 00 00 00 00 0A 50 4E – Protection & Alarm flags
 void pylon_message_359()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data359
   {
     // Protection - Table 1
@@ -197,12 +207,16 @@ void pylon_message_359()
   data.byte5 = 0x50; // P
   data.byte6 = 0x4e; // N
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x359, (uint8_t *)&data, sizeof(data359));
 }
 
 // 0x35C – C0 00 – Battery charge request flags
 void pylon_message_35c()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data35c
   {
     uint8_t byte0;
@@ -227,6 +241,8 @@ void pylon_message_35c()
     data.byte0 = data.byte0 | B01000000;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x35c, (uint8_t *)&data, sizeof(data35c));
 }
 
@@ -242,6 +258,8 @@ void pylon_message_35e()
 // Battery voltage - 0x356 – 4e 13 02 03 04 05 – Voltage / Current / Temp
 void pylon_message_356()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data356
   {
     int16_t voltage;
@@ -275,5 +293,7 @@ void pylon_message_356()
     data.temperature = 0;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x356, (uint8_t *)&data, sizeof(data356));
 }

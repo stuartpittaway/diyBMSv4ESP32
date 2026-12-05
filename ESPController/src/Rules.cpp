@@ -2,9 +2,12 @@
 static constexpr const char *const TAG = "diybms-rules";
 
 #include "Rules.h"
+#include "event_log.h"
+
+extern diybms_eeprom_settings mysettings;
 
 // Its critical these are in the same order as "enum Rule", and occupy the same index position
-const std::array<std::string, 1 + MAXIMUM_RuleNumber> Rules::RuleTextDescription = {
+const std::array<const char *, 1 + MAXIMUM_RuleNumber> Rules::RuleTextDescription = {
     "EmergencyStop",
     "BMSError",
     "CurrentMonitorOverCurrentAmps",
@@ -22,7 +25,7 @@ const std::array<std::string, 1 + MAXIMUM_RuleNumber> Rules::RuleTextDescription
     "Timer2",
     "Timer1"};
 
-const std::array<std::string, 1 + MAXIMUM_InternalWarningCode> Rules::InternalWarningCodeDescription =
+const std::array<const char *, 1 + MAXIMUM_InternalWarningCode> Rules::InternalWarningCodeDescription =
     {
         "NoWarning",
         "ModuleInconsistantBypassVoltage",
@@ -35,7 +38,7 @@ const std::array<std::string, 1 + MAXIMUM_InternalWarningCode> Rules::InternalWa
         "DischargePrevented",
         "NoExternalTempSensor"};
 
-const std::array<std::string, 1 + MAXIMUM_InternalErrorCode> Rules::InternalErrorCodeDescription =
+const std::array<const char *, 1 + MAXIMUM_InternalErrorCode> Rules::InternalErrorCodeDescription =
     {
         "NoError",
         "CommunicationsError",
@@ -119,7 +122,7 @@ void Rules::ProcessCell(uint8_t bank, uint8_t cellNumber, const CellModuleInfo *
         address_LowestCellVoltage = cellNumber;
     }
 
-    if (c->externalTemp != -40)
+    if (c->externalTemp != TEMPERATURE_NOT_AVAILABLE)
     {
         // Record that we do have at least one external temperature sensor on a module
         moduleHasExternalTempSensor = true;
@@ -142,7 +145,7 @@ void Rules::ProcessCell(uint8_t bank, uint8_t cellNumber, const CellModuleInfo *
         highestInternalTemp = c->internalTemp;
     }
 
-    if (c->externalTemp < lowestInternalTemp)
+    if (c->internalTemp < lowestInternalTemp)
     {
         lowestInternalTemp = c->internalTemp;
     }
@@ -187,7 +190,7 @@ void Rules::SetWarning(InternalWarningCode warncode)
 
     WarningCodes.at(warncode) = warncode;
     numberOfActiveWarnings++;
-    ESP_LOGI(TAG, "Set warning %i:%s", warncode, InternalWarningCodeDescription.at(warncode).c_str());
+    ESP_LOGI(TAG, "Set warning %i:%s", warncode, InternalWarningCodeDescription.at(warncode));
 }
 
 void Rules::SetError(InternalErrorCode err)
@@ -203,7 +206,7 @@ void Rules::SetError(InternalErrorCode err)
 
     ErrorCodes.at(err) = err;
     numberOfActiveErrors++;
-    ESP_LOGI(TAG, "Set error %i:%s", err, InternalErrorCodeDescription.at(err).c_str());
+    ESP_LOGI(TAG, "Set error %i:%s", err, InternalErrorCodeDescription.at(err));
 }
 
 /// @brief Run rules against cell/bank data
@@ -223,187 +226,137 @@ void Rules::RunRules(
     setRuleStatus(Rule::EmergencyStop, emergencyStop);
 
     // Timer 1 and Timer 2
-    setRuleStatus(Rule::Timer1, (mins >= value[Rule::Timer1] && mins <= hysteresisvalue[Rule::Timer1]));
-    setRuleStatus(Rule::Timer2, (mins >= value[Rule::Timer2] && mins <= hysteresisvalue[Rule::Timer2]));
+    setRuleStatus(Rule::Timer1, (mins >= value[Rule::Timer1] && mins <= hysteresisvalue[Rule::Timer1]),
+                  RuleChangeReason::Threshold, mins);
+    setRuleStatus(Rule::Timer2, (mins >= value[Rule::Timer2] && mins <= hysteresisvalue[Rule::Timer2]),
+                  RuleChangeReason::Threshold, mins);
 
     if (currentMonitor->validReadings)
     {
         // Currents can be both positive and negative (depending on current flow, we ABS that to get an always POSITIVE number)
         auto integercurrent = (uint32_t)(abs(currentMonitor->modbus.current) + (float)0.5);
 
-        if (integercurrent > value[Rule::CurrentMonitorOverCurrentAmps] && ruleOutcome(Rule::CurrentMonitorOverCurrentAmps) == false)
-        {
-            // CurrentMonitorOverCurrentAmps - TRIGGERED
-            setRuleStatus(Rule::CurrentMonitorOverCurrentAmps, true);
-        }
-        else if (integercurrent < hysteresisvalue[Rule::CurrentMonitorOverCurrentAmps] && ruleOutcome(Rule::CurrentMonitorOverCurrentAmps) == true)
-        {
-            // CurrentMonitorOverCurrentAmps - HYSTERESIS RESET
-            setRuleStatus(Rule::CurrentMonitorOverCurrentAmps, false);
-        }
+        UpdateRule(Rule::CurrentMonitorOverCurrentAmps,
+                   integercurrent > value[Rule::CurrentMonitorOverCurrentAmps],
+                   integercurrent < hysteresisvalue[Rule::CurrentMonitorOverCurrentAmps],
+                   (int32_t)integercurrent);
 
         auto integervoltagemV = (uint32_t)((currentMonitor->modbus.voltage * 1000.0) + (float)0.5);
 
-        if (integervoltagemV > value[Rule::CurrentMonitorOverVoltage] && ruleOutcome(Rule::CurrentMonitorOverVoltage) == false)
-        {
-            // Rule - CURRENT MONITOR Bank over voltage (mV)
-            setRuleStatus(Rule::CurrentMonitorOverVoltage, true);
-        }
-        else if (integervoltagemV < hysteresisvalue[Rule::CurrentMonitorOverVoltage] && ruleOutcome(Rule::CurrentMonitorOverVoltage) == true)
-        {
-            // Rule - CURRENT MONITOR Bank over voltage (mV) - HYSTERESIS RESET
-            setRuleStatus(Rule::CurrentMonitorOverVoltage, false);
-        }
+        // CURRENT MONITOR Bank over voltage (mV)
+        UpdateRule(Rule::CurrentMonitorOverVoltage,
+                   integervoltagemV > value[Rule::CurrentMonitorOverVoltage],
+                   integervoltagemV < hysteresisvalue[Rule::CurrentMonitorOverVoltage],
+                   (int32_t)integervoltagemV);
 
-        if (integervoltagemV < value[Rule::CurrentMonitorUnderVoltage] && ruleOutcome(Rule::CurrentMonitorUnderVoltage) == false)
-        {
-            // Rule - CURRENT MONITOR Bank under voltage (mV)
-            setRuleStatus(Rule::CurrentMonitorUnderVoltage, true);
-        }
-        else if (integervoltagemV > hysteresisvalue[Rule::CurrentMonitorUnderVoltage] && ruleOutcome(Rule::CurrentMonitorUnderVoltage) == true)
-        {
-            // Rule - CURRENT MONITOR Bank under voltage (mV) - HYSTERESIS RESET
-            setRuleStatus(Rule::CurrentMonitorUnderVoltage, false);
-        }
+        // CURRENT MONITOR Bank under voltage (mV)
+        UpdateRule(Rule::CurrentMonitorUnderVoltage,
+                   integervoltagemV < value[Rule::CurrentMonitorUnderVoltage],
+                   integervoltagemV > hysteresisvalue[Rule::CurrentMonitorUnderVoltage],
+                   (int32_t)integervoltagemV);
     }
     else
     {
         // We don't have valid current monitor readings, so the rule is ALWAYS false
-        setRuleStatus(Rule::CurrentMonitorOverCurrentAmps, false);
-        setRuleStatus(Rule::CurrentMonitorOverVoltage, false);
-        setRuleStatus(Rule::CurrentMonitorUnderVoltage, false);
+        setRuleStatus(Rule::CurrentMonitorOverCurrentAmps, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::CurrentMonitorOverVoltage, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::CurrentMonitorUnderVoltage, false, RuleChangeReason::NoValidData);
     }
 
     // At least 1 module is zero volt - not a problem whilst we are in stabilizing start up mode
     if (zeroVoltageModuleCount > 0 || invalidModuleCount > 0)
     {
-        setRuleStatus(Rule::ModuleOverVoltage, false);
-        setRuleStatus(Rule::ModuleUnderVoltage, false);
-        setRuleStatus(Rule::ModuleOverTemperatureInternal, false);
-        setRuleStatus(Rule::ModuleUnderTemperatureInternal, false);
-        setRuleStatus(Rule::ModuleOverTemperatureExternal, false);
-        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false);
+        setRuleStatus(Rule::ModuleOverVoltage, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderVoltage, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleOverTemperatureInternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderTemperatureInternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleOverTemperatureExternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false, RuleChangeReason::NoValidData);
 
         // Abort processing any more rules until controller is stable/running state
+        UpdateActiveRuleCount();
         return;
     }
 
     // Only rules which are based on temperature or voltage should go below this point....
-    if (highestCellVoltage > value[Rule::ModuleOverVoltage] && ruleOutcome(Rule::ModuleOverVoltage) == false)
-    {
-        // Rule Individual cell over voltage - TRIGGERED
-        setRuleStatus(Rule::ModuleOverVoltage, true);
-    }
-    else if (highestCellVoltage < hysteresisvalue[Rule::ModuleOverVoltage] && ruleOutcome(Rule::ModuleOverVoltage) == true)
-    {
-        // Rule Individual cell over voltage - HYSTERESIS RESET
-        setRuleStatus(Rule::ModuleOverVoltage, false);
-    }
 
-    if (lowestCellVoltage < value[Rule::ModuleUnderVoltage] && ruleOutcome(Rule::ModuleUnderVoltage) == false)
-    {
-        // Rule Individual cell under voltage (mV) - TRIGGERED
-        setRuleStatus(Rule::ModuleUnderVoltage, true);
-    }
-    else if (lowestCellVoltage > hysteresisvalue[Rule::ModuleUnderVoltage] && ruleOutcome(Rule::ModuleUnderVoltage) == true)
-    {
-        // Rule Individual cell under voltage (mV) - HYSTERESIS RESET
-        setRuleStatus(Rule::ModuleUnderVoltage, false);
-    }
+    // Individual cell over/under voltage (mV)
+    UpdateRule(Rule::ModuleOverVoltage,
+               highestCellVoltage > value[Rule::ModuleOverVoltage],
+               highestCellVoltage < hysteresisvalue[Rule::ModuleOverVoltage],
+               (int32_t)highestCellVoltage);
+    UpdateRule(Rule::ModuleUnderVoltage,
+               lowestCellVoltage < value[Rule::ModuleUnderVoltage],
+               lowestCellVoltage > hysteresisvalue[Rule::ModuleUnderVoltage],
+               (int32_t)lowestCellVoltage);
 
     // These rules only fire if external temp sensor actually exists
     if (moduleHasExternalTempSensor)
     {
-        // Doesn't cater for negative temperatures on rule (int8 vs uint32)
-        if ((highestExternalTemp > value[Rule::ModuleOverTemperatureExternal]) && ruleOutcome(Rule::ModuleOverTemperatureExternal) == false)
-        {
-            // Rule Individual cell over temperature (external probe)
-            setRuleStatus(Rule::ModuleOverTemperatureExternal, true);
-        }
-        else if ((highestExternalTemp < hysteresisvalue[Rule::ModuleOverTemperatureExternal]) && ruleOutcome(Rule::ModuleOverTemperatureExternal) == true)
-        {
-            // Rule Individual cell over temperature (external probe) - HYSTERESIS RESET
-            setRuleStatus(Rule::ModuleOverTemperatureExternal, false);
-        }
-        // Doesn't cater for negative temperatures on rule (int8 vs uint32)
-        if ((lowestExternalTemp < value[Rule::ModuleUnderTemperatureExternal]) && ruleOutcome(Rule::ModuleUnderTemperatureExternal) == false)
-        {
-            // Rule Individual cell UNDER temperature (external probe)
-            setRuleStatus(Rule::ModuleUnderTemperatureExternal, true);
-        }
-        else if ((lowestExternalTemp > hysteresisvalue[Rule::ModuleUnderTemperatureExternal]) && ruleOutcome(Rule::ModuleUnderTemperatureExternal) == true)
-        {
-            // Rule Individual cell UNDER temperature (external probe) - HYSTERESIS RESET
-            setRuleStatus(Rule::ModuleUnderTemperatureExternal, false);
-        }
+        // Individual cell over/under temperature (external probe)
+        UpdateRule(Rule::ModuleOverTemperatureExternal,
+                   highestExternalTemp > value[Rule::ModuleOverTemperatureExternal],
+                   highestExternalTemp < hysteresisvalue[Rule::ModuleOverTemperatureExternal],
+                   (int32_t)highestExternalTemp);
+        UpdateRule(Rule::ModuleUnderTemperatureExternal,
+                   lowestExternalTemp < value[Rule::ModuleUnderTemperatureExternal],
+                   lowestExternalTemp > hysteresisvalue[Rule::ModuleUnderTemperatureExternal],
+                   (int32_t)lowestExternalTemp);
     }
     else
     {
-        setRuleStatus(Rule::ModuleOverTemperatureExternal, false);
-        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false);
+        setRuleStatus(Rule::ModuleOverTemperatureExternal, false, RuleChangeReason::NoValidData);
+        setRuleStatus(Rule::ModuleUnderTemperatureExternal, false, RuleChangeReason::NoValidData);
     }
 
-    // Internal temperature monitoring and rules
-    // Does not cope with negative temperatures on rule (int8 vs uint32)
-    if ((highestInternalTemp > value[Rule::ModuleOverTemperatureInternal]) && ruleOutcome(Rule::ModuleOverTemperatureInternal) == false)
-    {
-        // Rule Individual cell over temperature (Internal probe)
-        setRuleStatus(Rule::ModuleOverTemperatureInternal, true);
-    }
-    else if ((highestInternalTemp < hysteresisvalue[Rule::ModuleOverTemperatureInternal]) && ruleOutcome(Rule::ModuleOverTemperatureInternal) == true)
-    {
-        // Rule Individual cell over temperature (Internal probe) - HYSTERESIS RESET
-        setRuleStatus(Rule::ModuleOverTemperatureInternal, false);
-    }
+    // Individual cell over/under temperature (internal probe)
+    UpdateRule(Rule::ModuleOverTemperatureInternal,
+               highestInternalTemp > value[Rule::ModuleOverTemperatureInternal],
+               highestInternalTemp < hysteresisvalue[Rule::ModuleOverTemperatureInternal],
+               (int32_t)highestInternalTemp);
+    UpdateRule(Rule::ModuleUnderTemperatureInternal,
+               lowestInternalTemp < value[Rule::ModuleUnderTemperatureInternal],
+               lowestInternalTemp > hysteresisvalue[Rule::ModuleUnderTemperatureInternal],
+               (int32_t)lowestInternalTemp);
 
-    // Doesn't cater for negative temperatures on rule (int8 vs uint32)
-    if ((lowestInternalTemp < value[Rule::ModuleUnderTemperatureInternal]) && ruleOutcome(Rule::ModuleUnderTemperatureInternal) == false)
-    {
-        // Rule Individual cell UNDER temperature (Internal probe)
-        setRuleStatus(Rule::ModuleUnderTemperatureInternal, true);
-    }
-    else if ((lowestInternalTemp > hysteresisvalue[Rule::ModuleUnderTemperatureInternal]) && ruleOutcome(Rule::ModuleUnderTemperatureInternal) == true)
-    {
-        // Rule Individual cell UNDER temperature (Internal probe) - HYSTERESIS RESET
-        setRuleStatus(Rule::ModuleUnderTemperatureInternal, false);
-    }
+    // Whole bank over/under voltage (mV)
+    UpdateRule(Rule::BankOverVoltage,
+               highestBankVoltage > value[Rule::BankOverVoltage],
+               highestBankVoltage < hysteresisvalue[Rule::BankOverVoltage],
+               (int32_t)highestBankVoltage);
+    UpdateRule(Rule::BankUnderVoltage,
+               lowestBankVoltage < value[Rule::BankUnderVoltage],
+               lowestBankVoltage > hysteresisvalue[Rule::BankUnderVoltage],
+               (int32_t)lowestBankVoltage);
 
-    // Whole Bank voltages
-    if (highestBankVoltage > value[Rule::BankOverVoltage] && ruleOutcome(Rule::BankOverVoltage) == false)
-    {
-        // Rule - Bank over voltage (mV)
-        setRuleStatus(Rule::BankOverVoltage, true);
-    }
-    else if (highestBankVoltage < hysteresisvalue[Rule::BankOverVoltage] && ruleOutcome(Rule::BankOverVoltage) == true)
-    {
-        // Rule - Bank over voltage (mV) - HYSTERESIS RESET
-        setRuleStatus(Rule::BankOverVoltage, false);
-    }
+    // Voltage range across a bank
+    UpdateRule(Rule::BankRange,
+               highestBankRange > value[Rule::BankRange],
+               highestBankRange < hysteresisvalue[Rule::BankRange],
+               (int32_t)highestBankRange);
 
-    if (lowestBankVoltage < value[Rule::BankUnderVoltage] && ruleOutcome(Rule::BankUnderVoltage) == false)
-    {
-        // Rule - Bank under voltage (mV)
-        setRuleStatus(Rule::BankUnderVoltage, true);
-    }
-    else if (lowestBankVoltage > hysteresisvalue[Rule::BankUnderVoltage] && ruleOutcome(Rule::BankUnderVoltage) == true)
-    {
-        // Rule - Bank under voltage (mV) - HYSTERESIS RESET
-        setRuleStatus(Rule::BankUnderVoltage, false);
-    }
+    UpdateActiveRuleCount();
+}
 
-    // While Bank voltages
-    if (highestBankRange > value[Rule::BankRange] && ruleOutcome(Rule::BankRange) == false)
+void Rules::UpdateRule(Rule r, bool triggerCondition, bool resetCondition, int32_t measured)
+{
+    if (ruleOutcome(r) == false)
     {
-        // Rule - Bank Range
-        setRuleStatus(Rule::BankRange, true);
+        if (triggerCondition)
+        {
+            // TRIGGERED
+            setRuleStatus(r, true, RuleChangeReason::Threshold, measured);
+        }
     }
-    else if (highestBankRange < hysteresisvalue[Rule::BankRange] && ruleOutcome(Rule::BankRange) == true)
+    else if (resetCondition)
     {
-        // Rule - Bank Range - HYSTERESIS RESET
-        setRuleStatus(Rule::BankRange, false);
+        // HYSTERESIS RESET
+        setRuleStatus(r, false, RuleChangeReason::Threshold, measured);
     }
+}
 
-    // Total up the active rules
+void Rules::UpdateActiveRuleCount()
+{
     active_rule_count = 0;
 
     for (const auto &v : rule_outcome)
@@ -413,7 +366,7 @@ void Rules::RunRules(
     }
 }
 
-bool Rules::SharedChargingDischargingRules(const diybms_eeprom_settings *mysettings)
+bool Rules::SharedChargingDischargingRules(const diybms_eeprom_settings *mysettings) const
 {
     if (mysettings->protocol == ProtocolEmulation::EMULATION_DISABLED)
         return false;
@@ -541,11 +494,6 @@ void Rules::CalculateDynamicChargeCurrent(const diybms_eeprom_settings *mysettin
     ESP_LOGD(TAG, "value1=%f", value1);
     ESP_LOGD(TAG, "value2=%f", value2);
 
-    // This is always 1 :-)
-    double knee_voltage = 0 / 100.0F;
-    double at_knee = pow(value1, knee_voltage * pow(knee_voltage, value2));
-    ESP_LOGD(TAG, "at_knee=%f", at_knee);
-
     double target_cell_voltage = (mysettings->cellmaxmv - mysettings->kneemv) / 100.0F;
     double at_target_cell_voltage = pow(value1, target_cell_voltage * pow(target_cell_voltage, value2));
     ESP_LOGD(TAG, "at_target_cell_voltage=%f", at_target_cell_voltage);
@@ -554,12 +502,13 @@ void Rules::CalculateDynamicChargeCurrent(const diybms_eeprom_settings *mysettin
     double at_actual_cell_voltage = pow(value1, actual_cell_voltage * pow(actual_cell_voltage, value2));
     ESP_LOGD(TAG, "at_actual_cell_voltage=%f", at_actual_cell_voltage);
 
-    double percent = 1 - (at_actual_cell_voltage / at_knee) / at_target_cell_voltage;
+    // (the value at the knee voltage is always pow(value1, 0) = 1, so it is not part of the calculation)
+    double percent = 1 - at_actual_cell_voltage / at_target_cell_voltage;
     ESP_LOGD(TAG, "percent=%f", percent);
 
-    if (percent < 0.01)
+    if (!(percent >= 0.01))
     {
-        // Catch small values and also negatives, 1% is the lowest we go...
+        // Catch small values, negatives and NaN/inf results, 1% is the lowest we go...
         percent = 0.01;
     }
 
@@ -605,7 +554,7 @@ void Rules::CalculateDynamicChargeVoltage(const diybms_eeprom_settings *mysettin
         // ESP_LOGD(TAG, "lowest=%u", lowest);
 
         // Return MIN of either the "lowest Bank voltage" or the "user specified value"
-        dynamicChargeVoltage = min(lowest, (uint32_t)mysettings->chargevolt);
+        dynamicChargeVoltage = static_cast<uint16_t>(std::min(lowest, (uint32_t)mysettings->chargevolt));
         return;
     }
 
@@ -636,15 +585,16 @@ void Rules::CalculateDynamicChargeVoltage(const diybms_eeprom_settings *mysettin
     ESP_LOGD(TAG, "MminusH=%u", MminusH);
 
     // Jump to start of cells in the correct bank.
-    uint8_t cellid = index_bank_HighestCellVoltage * mysettings->totalNumberOfSeriesModules;
+    const uint8_t firstcell = index_bank_HighestCellVoltage * mysettings->totalNumberOfSeriesModules;
     for (uint8_t i = 0; i < mysettings->totalNumberOfSeriesModules; i++)
     {
-        if (cellarray[i].voltagemV >= HminusR)
+        const uint8_t cellid = firstcell + i;
+        if (cellarray[cellid].voltagemV >= HminusR)
         {
-            S += ((MminusH) * (cellarray[i].voltagemV - (HminusR)) / R);
+            S += ((MminusH) * (cellarray[cellid].voltagemV - (HminusR)) / R);
         }
 
-        ESP_LOGD(TAG, "id=%u, V=%u, S=%u", cellid, cellarray[i].voltagemV, S);
+        ESP_LOGD(TAG, "id=%u, V=%u, S=%u", cellid, cellarray[cellid].voltagemV, S);
     }
 
     // Scale down to 0.1V
@@ -652,12 +602,12 @@ void Rules::CalculateDynamicChargeVoltage(const diybms_eeprom_settings *mysettin
     ESP_LOGD(TAG, "S=%u", S);
 
     // Return MIN of either the above calculation or the "user specified value"
-    dynamicChargeVoltage = min(S, (uint32_t)mysettings->chargevolt);
+    dynamicChargeVoltage = static_cast<uint16_t>(std::min(S, (uint32_t)mysettings->chargevolt));
 
     // If we are floating, then use lowest of calculated voltage or float voltage
     if (chargemode == ChargingMode::floating)
     {
-        dynamicChargeVoltage = min(dynamicChargeVoltage, mysettings->floatvoltage);
+        dynamicChargeVoltage = std::min(dynamicChargeVoltage, mysettings->floatvoltage);
     }
 }
 
@@ -667,7 +617,9 @@ void Rules::CalculateDynamicChargeVoltage(const diybms_eeprom_settings *mysettin
 /// @return SoC is rounded down to nearest integer and limits output range between 0 and 100.
 uint16_t Rules::StateOfChargeWithRulesApplied(const diybms_eeprom_settings *mysettings, float realSOC) const
 {
-    auto value = (uint16_t)floor(realSOC);
+    // Clamp before the cast, converting a negative or NaN float to an unsigned integer is undefined
+    const float floored = floorf(realSOC);
+    uint16_t value = (floored >= 0.0F) ? (floored > 100.0F ? (uint16_t)100 : (uint16_t)floored) : (uint16_t)0;
 
     // Deliberately force SoC to be reported as 2%, to trick external CANBUS devices into trickle charging (if they support it)
     if (mysettings->socforcelow)
@@ -769,12 +721,23 @@ void Rules::CalculateChargingMode(const diybms_eeprom_settings *mysettings, cons
     }
 }
 
-void Rules::setRuleStatus(Rule r, bool value)
+void Rules::setRuleStatus(Rule r, bool value, RuleChangeReason reason, int32_t measured)
 {
     if (ruleOutcome(r) != value)
     {
         rule_outcome.at(r) = value;
-        ESP_LOGI(TAG, "Rule %s state=%u", RuleTextDescription.at(r).c_str(), (uint8_t)value);
+        ESP_LOGI(TAG, "Rule %s state=%u", RuleTextDescription.at(r), (uint8_t)value);
+
+        // Every change is recorded here, rules can trigger and clear within seconds.
+        // Triggered: the trigger value.  Cleared: the hysteresis value it had to get back past.
+        // A rule forced off (no valid data, reset) did not cross a threshold, so no value then.
+        int32_t threshold = 0;
+        if (reason == RuleChangeReason::Threshold)
+        {
+            threshold = value ? mysettings.rulevalue[r] : mysettings.rulehysteresis[r];
+        }
+        eventlog.Add(value ? EventType::RuleTriggered : EventType::RuleCleared, (uint8_t)r, (uint8_t)reason, threshold,
+                     measured);
     }
 }
 
@@ -783,5 +746,6 @@ void Rules::setChargingMode(ChargingMode newMode)
     if (chargemode == newMode)
         return;
     ESP_LOGI(TAG, "Charging mode changed %u", newMode);
+    eventlog.Add(EventType::ChargeModeChanged, (uint8_t)newMode, (uint8_t)chargemode);
     chargemode = newMode;
 }

@@ -19,12 +19,12 @@ static constexpr const char *const TAG = "diybms-victron";
 // Transmit the DIYBMS hostname via two CAN Messages
 void victron_message_370_371()
 {
-  char buffer[16+1];
-  memset( buffer, 0, sizeof(buffer) );
-  strncpy(buffer,hostname.c_str(),sizeof(buffer));
+  std::array<char, 17> buffer; // 16 chars plus null terminator
+  buffer.fill('\0');
+  strncpy(buffer.data(), hostname.c_str(), buffer.size());
 
-  send_canbus_message(0x370, (const uint8_t *)&buffer[0], 8);
-  send_canbus_message(0x371, (const uint8_t *)&buffer[8], 8);
+  send_canbus_message(0x370, reinterpret_cast<const uint8_t *>(buffer.data()), 8);
+  send_canbus_message(0x371, reinterpret_cast<const uint8_t *>(buffer.data() + 8), 8);
 }
 
 void victron_message_35e()
@@ -47,7 +47,7 @@ void victron_message_35f()
   // Not used by Victron
   data.BatteryModel = 0;
   // Need to swap bytes for this to make sense.
-  data.Firmwareversion = ((uint16_t)COMPILE_WEEK_NUMBER_BYTE << 8) | COMPILE_YEAR_BYTE;
+  data.Firmwareversion = ((uint16_t)COMMIT_WEEK_NUMBER_BYTE << 8) | COMMIT_YEAR_BYTE;
 
   data.OnlinecapacityinAh = mysettings.nominalbatcap;
 
@@ -57,47 +57,59 @@ void victron_message_35f()
 void SetBankAndModuleText(char *buffer, uint8_t cellid)
 {
   uint8_t bank = cellid / mysettings.totalNumberOfSeriesModules;
-  uint8_t module = cellid - (bank * mysettings.totalNumberOfSeriesModules);
+  // Module
+  uint8_t m = cellid - (bank * mysettings.totalNumberOfSeriesModules);
 
   // Clear all 8 bytes
   memset(buffer, 0, 8);
 
-  snprintf(buffer, 8, "b%d m%d", bank, module);
+  snprintf(buffer, 8, "b%d m%d", bank, m);
 }
 
 void victron_message_374_375_376_377()
 {
   struct candata
   {
-    char text[8];
+    std::array<char,8> text;
   };
+
+  // Take a copy of the module addresses whilst holding the lock, then release it
+  // before transmitting, as each CAN send can block waiting for the bus.
+  uint8_t address_lowest_cell, address_highest_cell, address_lowest_temp, address_highest_temp;
+  {
+    SharedDataLock data_lock;
+    address_lowest_cell = rules.address_LowestCellVoltage;
+    address_highest_cell = rules.address_HighestCellVoltage;
+    address_lowest_temp = rules.address_lowestExternalTemp;
+    address_highest_temp = rules.address_highestExternalTemp;
+  }
 
   candata data;
 
-  if (rules.address_LowestCellVoltage < maximum_controller_cell_modules)
+  if (address_lowest_cell < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text, rules.address_LowestCellVoltage);
+    SetBankAndModuleText(data.text.data(), address_lowest_cell);
     // Min. cell voltage id string [1]
     send_canbus_message(0x374, (uint8_t *)&data, sizeof(candata));
   }
 
-  if (rules.address_HighestCellVoltage < maximum_controller_cell_modules)
+  if (address_highest_cell < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text, rules.address_HighestCellVoltage);
+    SetBankAndModuleText(data.text.data(), address_highest_cell);
     // Max. cell voltage id string [1]
     send_canbus_message(0x375, (uint8_t *)&data, sizeof(candata));
   }
 
-  if (rules.address_lowestExternalTemp < maximum_controller_cell_modules)
+  if (address_lowest_temp < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text, rules.address_lowestExternalTemp);
+    SetBankAndModuleText(data.text.data(), address_lowest_temp);
     // Min. cell voltage id string [1]
     send_canbus_message(0x376, (uint8_t *)&data, sizeof(candata));
   }
 
-  if (rules.address_highestExternalTemp < maximum_controller_cell_modules)
+  if (address_highest_temp < maximum_controller_cell_modules)
   {
-    SetBankAndModuleText(data.text, rules.address_highestExternalTemp);
+    SetBankAndModuleText(data.text.data(), address_highest_temp);
     // Min. cell voltage id string [1]
     send_canbus_message(0x377, (uint8_t *)&data, sizeof(candata));
   }
@@ -126,7 +138,9 @@ That strategy does not work with a Victron system.
 */
 void victron_message_351()
 {
-  uint8_t number_of_active_errors = 0;
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
+  //uint8_t number_of_active_errors = 0;
 
   struct data351
   {
@@ -146,7 +160,7 @@ void victron_message_351()
   // Defaults (do nothing)
   // Don't use zero for voltage - this indicates to Victron an over voltage situation, and Victron gear attempts to dump
   // the whole battery contents!  (feedback from end users)
-  data.chargevoltagelimit = rules.lowestBankVoltage / 100;
+  data.chargevoltagelimit = static_cast<uint16_t>(rules.lowestBankVoltage / 100);
   data.maxchargecurrent = 0;
 
   if (rules.IsChargeAllowed(&mysettings))
@@ -154,7 +168,7 @@ void victron_message_351()
     if (rules.numberOfBalancingModules > 0 && mysettings.stopchargebalance == true)
     {
       // Balancing, stop charge
-      data.chargevoltagelimit = rules.lowestBankVoltage / 100;
+      data.chargevoltagelimit = static_cast<uint16_t>(rules.lowestBankVoltage / 100);
       data.maxchargecurrent = 0;
     }
     else
@@ -174,12 +188,26 @@ void victron_message_351()
     data.maxdischargecurrent = mysettings.dischargecurrent;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x351, (uint8_t *)&data, sizeof(data351));
+
+  // Zero charge current is normal (charge prevented/balancing), so only log on transition
+  static bool previousChargeCurrentZero = false;
+  const bool chargeCurrentZero = (data.maxchargecurrent == 0);
+  if (chargeCurrentZero != previousChargeCurrentZero)
+  {
+    ESP_LOGD(TAG, "victron_message_351: maxchargecurrent %s", chargeCurrentZero ? "now zero" : "restored");
+    previousChargeCurrentZero = chargeCurrentZero;
+  }
 }
+
 
 // S.o.C value
 void victron_message_355()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data355
   {
     uint16_t stateofchargevalue;
@@ -195,6 +223,8 @@ void victron_message_355()
     // 2 SOH value un16 1 %
     data.stateofhealthvalue = (uint16_t)(trunc(mysettings.soh_percent));
 
+    // Release the shared data lock before transmitting, CAN can block
+    data_lock.unlock();
     send_canbus_message(0x355, (uint8_t *)&data, sizeof(data355));
   }
 }
@@ -202,6 +232,8 @@ void victron_message_355()
 // Battery voltage
 void victron_message_356()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data356
   {
     int16_t voltage;
@@ -213,12 +245,12 @@ void victron_message_356()
 
   // Use highest bank voltage calculated by controller and modules
   // Scale 0.01V
-  data.voltage = rules.highestBankVoltage / 10;
+  data.voltage = static_cast<int16_t>(rules.highestBankVoltage / 10);
 
   // If current shunt is installed, use the voltage from that as it should be more accurate
   if (mysettings.currentMonitoringEnabled && currentMonitor.validReadings)
   {
-    data.voltage = currentMonitor.modbus.voltage * 100.0;
+    data.voltage = static_cast<int16_t>(currentMonitor.modbus.voltage * 100.0);
   }
 
   data.current = 0;
@@ -226,13 +258,13 @@ void victron_message_356()
   if (mysettings.currentMonitoringEnabled && currentMonitor.validReadings)
   {
     // Scale 0.1A
-    data.current = currentMonitor.modbus.current * 10;
+    data.current = static_cast<int16_t>(currentMonitor.modbus.current * 10.0);
   }
 
   // Temperature 0.1C using external temperature sensor
   if (rules.moduleHasExternalTempSensor)
   {
-    data.temperature = (int16_t)rules.highestExternalTemp * (int16_t)10;
+    data.temperature = static_cast<int16_t>(rules.highestExternalTemp * 10);
   }
   else
   {
@@ -240,12 +272,16 @@ void victron_message_356()
     data.temperature = 0;
   }
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x356, (uint8_t *)&data, sizeof(data356));
 }
 
 // Send alarm details to Victron over CANBUS
 void victron_message_35a()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
 
   struct data35a
   {
@@ -289,9 +325,9 @@ void victron_message_35a()
     // BYTE 0
     //(bit 0+1) General alarm (not implemented)
     //(bit 2+3) Battery low voltage alarm
-    data.byte0 |= ((rules.ruleOutcome(Rule::BankOverVoltage) | rules.ruleOutcome(Rule::CurrentMonitorOverVoltage)) ? BIT23_ALARM : BIT23_OK);
+    data.byte0 |= ((rules.ruleOutcome(Rule::BankOverVoltage) || rules.ruleOutcome(Rule::CurrentMonitorOverVoltage)) ? BIT23_ALARM : BIT23_OK);
     //(bit 4+5) Battery high voltage alarm
-    data.byte0 |= ((rules.ruleOutcome(Rule::BankUnderVoltage) | rules.ruleOutcome(Rule::CurrentMonitorUnderVoltage)) ? BIT45_ALARM : BIT45_OK);
+    data.byte0 |= ((rules.ruleOutcome(Rule::BankUnderVoltage) || rules.ruleOutcome(Rule::CurrentMonitorUnderVoltage)) ? BIT45_ALARM : BIT45_OK);
 
     //(bit 6+7) Battery high temperature alarm
     if (rules.moduleHasExternalTempSensor)
@@ -368,11 +404,15 @@ void victron_message_35a()
   // Log out the buffer for debugging
   ESP_LOG_BUFFER_HEX_LEVEL(TAG, &data, sizeof(data35a), ESP_LOG_DEBUG);
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x35a, (uint8_t *)&data, sizeof(data35a));
 }
 
 void victron_message_372()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
   struct data372
   {
     uint16_t numberofmodulesok;
@@ -388,11 +428,15 @@ void victron_message_372()
   // data.numberofmodulesblockingdischarge = 0;
   // data.numberofmodulesoffline = rules.invalidModuleCount;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x372, (uint8_t *)&data, sizeof(data372));
 }
 
 void victron_message_373()
 {
+  // Hold the rules/current monitor data steady whilst building this message
+  SharedDataLock data_lock;
 
   struct data373
   {
@@ -409,5 +453,7 @@ void victron_message_373()
   data.maxcellvoltage = rules.highestCellVoltage;
   data.mincellvoltage = rules.lowestCellVoltage;
 
+  // Release the shared data lock before transmitting, CAN can block
+  data_lock.unlock();
   send_canbus_message(0x373, (uint8_t *)&data, sizeof(data373));
 }

@@ -30,7 +30,6 @@ INA229-Q1 AEC-Q100, 85-V, 20-Bit, Ultra-Precise Power/Energy/Charge Monitor With
 https://www.ti.com/lit/ds/symlink/ina229-q1.pdf?ts=1599057970767
 */
 
-#define CONFIG_DISABLE_HAL_LOCKS 1
 
 #pragma once
 
@@ -154,14 +153,14 @@ public:
         // Conversion times for voltage, current  temperature
         // 128 times sample averaging
         // MODE  = 1111 = Continuous bus, shunt voltage and temperature
-        // VBUSCT= 111 = 6h = 4120µs BUS VOLT
-        //  VSHCT= 111 = 6h = 4120µs CURRENT
+        // VBUSCT= 111 = 7h = 4120µs BUS VOLT
+        //  VSHCT= 111 = 7h = 4120µs CURRENT
         //   VTCT= 010 = 2h =  150µs TEMPERATURE
         //    AVG= 100 = 4h = 128 ADC sample averaging count
         // B1111 111 111 010 100 = 0xFFD4
         registers.R_ADC_CONFIG = 0xFFD4;
 
-        registers.R_CONFIG = _BV(4); // ADCRANGE = 40.96mV scale
+        registers.R_CONFIG = 0; // ADCRANGE = 0 = 163.84mV scale
 
         // Defaults for battery capacity/voltages
         registers.batterycapacity_amphour = 280;
@@ -231,6 +230,21 @@ public:
     float calc_charge_efficiency_factor()  const{ return registers.charge_efficiency_factor; }
     float calc_state_of_charge()  const{ return SOC / 100.0F; }
 
+    /// @brief True once a full charge has been seen (the SoC was reset to 100%)
+    bool full_charge_known() const { return fullChargeKnown; }
+    /// @brief Time of the last full charge, seconds since 1970 (UTC), 0 = the clock was not set at the time.
+    /// Kept up to date while the battery stays fully charged (tail current period).
+    uint32_t last_full_charge_time() const { return lastFullChargeTime; }
+    /// @brief Largest net amount of charge (mAh) taken out of the battery since the last full charge
+    uint32_t max_milliamphour_used_since_full() const { return maxUsedSinceFull; }
+    /// @brief Restore the values saved to flash
+    void SetFullChargeInfo(uint32_t time, uint32_t maxUsed)
+    {
+        fullChargeKnown = true;
+        lastFullChargeTime = time;
+        maxUsedSinceFull = maxUsed;
+    }
+
     float calc_voltage()  const{ return voltage; }
     float calc_current()  const{ return current; }
     float calc_power()  const{ return power; }
@@ -252,19 +266,22 @@ public:
     }
     float calc_overpowerlimit() const
     {
-        return ConvertFrom2sComp(registers.R_PWR_LIMIT) * 256.0F * 3.2F * registers.CURRENT_LSB;
+        // PWR_LIMIT is unsigned (datasheet table 7-22), 256 x the POWER register LSB
+        return (float)registers.R_PWR_LIMIT * 256.0F * 3.2F * registers.CURRENT_LSB;
     }
     float calc_overvoltagelimit()  const{ return (float)ConvertFrom2sComp(registers.R_BOVL) * 0.003125F; }
     float calc_undervoltagelimit()  const{ return (float)ConvertFrom2sComp(registers.R_BUVL) * 0.003125F; }
-    float calc_overcurrentlimit()  const{ return ((float)ConvertFrom2sComp(registers.R_SOVL) / 1000.0F * 1.25F) / full_scale_adc * registers.shunt_max_current; }
-    float calc_undercurrentlimit()  const{ return ((float)ConvertFrom2sComp(registers.R_SUVL) / 1000.0F * 1.25F) / full_scale_adc * registers.shunt_max_current; }
+    float calc_overcurrentlimit()  const{ return shunt_limit_amps(registers.R_SOVL); }
+    float calc_undercurrentlimit()  const{ return shunt_limit_amps(registers.R_SUVL); }
 
     bool calc_tempcompenabled() const { return (registers.R_CONFIG & bit(5)) != 0; }
 
     uint16_t calc_alerts()
     {
-        registers.R_DIAG_ALRT = read16bits(INA_REGISTER::DIAG_ALRT);
-        return registers.R_DIAG_ALRT & ALL_ALERT_BITS;
+        // Keep the read-back (which includes the status flags) apart from registers.R_DIAG_ALRT,
+        // the configuration bits that Configure() writes to the chip.
+        diag_alrt_value = read16bits(INA_REGISTER::DIAG_ALRT);
+        return diag_alrt_value & ALL_ALERT_BITS;
     }
     void SetSOC(uint16_t value);
     void SetSOCByMilliAmpCounter(uint32_t in,uint32_t out);
@@ -283,11 +300,78 @@ private:
     float power = 0;
     float temperature = 0;
 
-    const float full_scale_adc = 40.96F;
+    // CONFIG bit 4 (ADCRANGE) selects the shunt voltage full scale.  This driver uses the
+    // wide one, because the web UI offers shunts up to 150mV and the narrow range stops at
+    // 40.96mV - on the narrow range a 150A/50mV shunt reads no further than 122.88A, and a
+    // 500A/150mV shunt no further than 136.53A.  CURRENT_LSB is sized to this full scale
+    // (see CalculateLSB), so a shunt can be read well beyond its rating.
+    //
+    //   ADCRANGE=0  +-163.84mV   VSHUNT  312.5nV/LSB   SOVL/SUVL    5uV/LSB   SHUNT_CAL x1
+    //   ADCRANGE=1   +-40.96mV   VSHUNT 78.125nV/LSB   SOVL/SUVL 1.25uV/LSB   SHUNT_CAL x4
+    //
+    // (INA229 datasheet SLYS023A: table 8-1 full scale, table 7-9 VSHUNT, tables 7-17 and
+    //  7-18 SOVL/SUVL, equation 2 SHUNT_CAL)
+    //
+    // Nothing is given up for it.  Offset voltage, offset drift and gain error are each
+    // specified once, with no ADCRANGE qualifier, and the noise floor is lower in absolute
+    // terms: at the 4120us / 128 sample averaging configured above the datasheet gives 19.7
+    // noise-free bits over +-163.84mV against 17.1 over +-40.96mV, so 385nV against 582nV
+    // (table 8-2).
+    static constexpr float full_scale_adc = 163.84F;
+
+    // SOVL and SUVL hold a shunt voltage, in units of 5uV while ADCRANGE is 0
+    // (INA229 datasheet SLYS023A, tables 7-17 and 7-18).  A current of I amps develops
+    // I * shunt_millivolt / shunt_max_current millivolts across the shunt, so a threshold
+    // of I amps is
+    //
+    //   I * shunt_millivolt * 1000 / (LSB_uV * shunt_max_current)
+    //
+    // A threshold beyond what the ADC can measure cannot be honoured, so clamp rather than
+    // let the value wrap round into a small - or negative - threshold.
+    static constexpr float SHUNT_LIMIT_MICROVOLT_LSB = 5.0F;
+    static constexpr int16_t SHUNT_LIMIT_REGISTER_MAX = 32767;
+
+    int16_t shunt_limit_register(int32_t centiamps) const
+    {
+        float reg = ((float)centiamps / 100.0F) * (float)registers.shunt_millivolt * 1000.0F /
+                    (SHUNT_LIMIT_MICROVOLT_LSB * (float)registers.shunt_max_current);
+
+        if (reg >= (float)SHUNT_LIMIT_REGISTER_MAX)
+        {
+            return SHUNT_LIMIT_REGISTER_MAX;
+        }
+        if (reg <= (float)-SHUNT_LIMIT_REGISTER_MAX)
+        {
+            return -SHUNT_LIMIT_REGISTER_MAX;
+        }
+        return (int16_t)reg;
+    }
+
+    float shunt_limit_amps(uint16_t reg) const
+    {
+        return (float)ConvertFrom2sComp(reg) * SHUNT_LIMIT_MICROVOLT_LSB *
+               (float)registers.shunt_max_current / ((float)registers.shunt_millivolt * 1000.0F);
+    }
+
+    // SHUNT_CAL is a 15-bit field, bit 15 is reserved (datasheet table 7-7)
+    static constexpr uint16_t SHUNT_CAL_MASK = 0x7FFF;
+
+    // A calibration override only trims for shunt and circuit tolerance - a percent or two.
+    // A value further than this from the calculated one belongs to a different scale (for
+    // example a pre-release build, or older firmware on a shunt of 40.96mV or less) and is
+    // ignored in favour of the calculated value.
+    static constexpr float SHUNT_CAL_MAX_TRIM = 0.10F;
+
+
     // const float CoulombsToAmpHours = 1.0F / 3600.0F;
     const float CoulombsToMilliAmpHours = 1.0F / 3.6F;
 
     uint8_t max_soc_reset_counter = 0;
+
+    bool fullChargeKnown = false;
+    uint32_t lastFullChargeTime = 0;
+    uint32_t maxUsedSinceFull = 0;
+    uint32_t MilliAmpHourUsedSinceFull() const;
     int64_t soc_reset_time;
     int32_t last_charge_coulombs = 0;
 
@@ -372,13 +456,6 @@ private:
         // Return NEGATIVE of the value
         v = -value;
         return v;
-    }
-
-    // Calculated power output.  Output value in watts. Unsigned representation. Positive value.
-    float Power()
-    {
-        // POWER Power [W] = 3.2 x CURRENT_LSB x POWER
-        return (float)spi_readUint24(INA_REGISTER::POWER) * (float)3.2 * registers.CURRENT_LSB;
     }
 
     // The INA228 device has an internal temperature sensor which can measure die temperature from –40 °C to +125°C.

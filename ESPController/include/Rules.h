@@ -4,6 +4,8 @@
 #pragma once
 
 #include "defines.h"
+#include "shared_data_lock.h"
+#include "event_log.h"
 
 // Needs to match the ordering on the HTML screen
 // You also need to update "RuleTextDescription" (Rules.cpp)
@@ -74,7 +76,13 @@ private:
     uint16_t dynamicChargeVoltage;
     uint16_t dynamicChargeCurrent;
 
-    bool SharedChargingDischargingRules(const diybms_eeprom_settings *mysettings);
+    bool SharedChargingDischargingRules(const diybms_eeprom_settings *mysettings) const;
+
+    /// @brief Recount the number of TRUE values in rule_outcome
+    void UpdateActiveRuleCount();
+
+    /// @brief Apply a rule with hysteresis: switch ON when triggerCondition is true, OFF when resetCondition is true
+    void UpdateRule(Rule r, bool triggerCondition, bool resetCondition, int32_t measured);
 
     /// @brief Calculate future time (specified in minutes)
     /// @param minutes number of minutes to delay for
@@ -89,9 +97,9 @@ private:
     std::array<bool, RELAY_RULES> rule_outcome;
 
 public:
-    static const std::array<std::string, 1 + MAXIMUM_RuleNumber> RuleTextDescription;
-    static const std::array<std::string, 1 + MAXIMUM_InternalWarningCode> InternalWarningCodeDescription;
-    static const std::array<std::string, 1 + MAXIMUM_InternalErrorCode> InternalErrorCodeDescription;
+    static const std::array<const char *, 1 + MAXIMUM_RuleNumber> RuleTextDescription;
+    static const std::array<const char *, 1 + MAXIMUM_InternalWarningCode> InternalWarningCodeDescription;
+    static const std::array<const char *, 1 + MAXIMUM_InternalErrorCode> InternalErrorCodeDescription;
 
     // Number of TRUE values in array rule_outcome
     uint8_t active_rule_count;
@@ -150,7 +158,10 @@ public:
     /// @brief Set a rule status
     /// @param r Rule to change
     /// @param value True = rule is active
-    void setRuleStatus(Rule r, bool value);
+    /// @param reason Why it changed, recorded in the event log
+    /// @param measured The value that crossed the threshold, recorded in the event log
+    void setRuleStatus(Rule r, bool value, RuleChangeReason reason = RuleChangeReason::Threshold,
+                       int32_t measured = EVENT_NO_MEASUREMENT);
 
     // True if at least 1 module has an external temp sensor fitted
     bool moduleHasExternalTempSensor;
@@ -163,8 +174,9 @@ public:
         }
         if (chargemode == ChargingMode::absorb || chargemode == ChargingMode::floating)
         {
-            // Calculate seconds from microseconds
-            return (int32_t)((ChargingTimer - esp_timer_get_time()) / (int64_t)1E6);
+            // Calculate seconds from microseconds, never negative (timer has expired but mode not yet changed)
+            const int64_t remaining = (ChargingTimer - esp_timer_get_time()) / (int64_t)1E6;
+            return remaining > 0 ? (int32_t)remaining : 0;
         }
         // All other charge modes return zero
         return 0;
@@ -185,9 +197,9 @@ public:
     /// @brief Clear all rules (off)
     void resetAllRules()
     {
-        for (size_t i = 0; i < MAXIMUM_RuleNumber; i++)
+        for (size_t i = 0; i <= MAXIMUM_RuleNumber; i++)
         {
-            setRuleStatus((Rule)i, false);
+            setRuleStatus((Rule)i, false, RuleChangeReason::Reset);
         }
     }
 
@@ -195,7 +207,7 @@ public:
     /// @return true if any rule is true
     bool anyRuleTriggered()
     {
-        for (size_t i = 0; i < MAXIMUM_RuleNumber; i++)
+        for (size_t i = 0; i <= MAXIMUM_RuleNumber; i++)
         {
             if (ruleOutcome((Rule)i))
             {
@@ -248,5 +260,11 @@ public:
     int16_t DynamicChargeCurrent() const;
     uint16_t StateOfChargeWithRulesApplied(const diybms_eeprom_settings *mysettings, float realSOC) const;
 };
+
+// Changes to rule state requested from other tasks (e.g. the web server).
+// These are applied by rules_task to its working copy on the next cycle, so
+// they are not overwritten when the next snapshot is published.
+void RequestRulesReset();
+void RequestChargingModeReset();
 
 #endif

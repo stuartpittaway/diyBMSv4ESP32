@@ -25,7 +25,6 @@ https://creativecommons.org/licenses/by-nc-sa/2.0/uk/
 #define USE_ESP_IDF_LOG 1
 static constexpr const char *const TAG = "diybms-tft";
 
-#define CONFIG_DISABLE_HAL_LOCKS 1
 
 #include "defines.h"
 #include "HAL_ESP32.h"
@@ -45,7 +44,7 @@ volatile bool _screen_awake = false;
 volatile uint32_t _interrupt_triggered = 0;
 bool force_tft_wake = false;
 TimerHandle_t tftwake_timer;
-int8_t tftsleep_timer = 0;
+uint8_t tftsleep_timer = 0;
 
 ScreenTemplateToDisplay _lastScreenToDisplay = ScreenTemplateToDisplay::NotInstalled;
 uint8_t _ScreenToDisplayDelay = 0;
@@ -61,7 +60,7 @@ void ResetScreenSequence()
     _ScreenToDisplayDelay = 0;
     _ScreenPageCounter = 0;
     _lastScreenToDisplay = ScreenTemplateToDisplay::None;
-    tftsleep_timer = 120;
+    tftsleep_timer = mysettings.tft_sleep_seconds;
 }
 
 void IRAM_ATTR TFTScreenTouchInterrupt()
@@ -242,15 +241,19 @@ void PrepareTFT_ControlState()
 
         tft.setTextDatum(ML_DATUM);
         tft.setTextColor(TFT_YELLOW, SplashLogoPalette[3]);
-        tft.drawString(GIT_VERSION_SHORT, x, y, 2);
+        // The abbreviated hash, which is the first eight characters of GIT_VERSION
+        char shortversion[9];
+        memcpy(shortversion, GIT_VERSION, 8);
+        shortversion[8] = 0;
+        tft.drawString(shortversion, x, y, 2);
 
         y += 2 * fontHeight_2;
         tft.setTextColor(TFT_WHITE, SplashLogoPalette[3]);
         tft.setTextDatum(MR_DATUM);
-        tft.drawString("Build Date: ", x, y, 2);
+        tft.drawString("Commit Date: ", x, y, 2);
         tft.setTextDatum(ML_DATUM);
         tft.setTextColor(TFT_YELLOW, SplashLogoPalette[3]);
-        tft.drawString(COMPILE_DATE_TIME_SHORT, x, y, 2);
+        tft.drawString(COMMIT_DATE_TIME, x, y, 2);
         y += fontHeight_2;
 
         break;

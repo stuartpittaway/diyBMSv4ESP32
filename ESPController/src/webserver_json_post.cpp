@@ -5,6 +5,9 @@ static constexpr const char *const TAG = "diybms-webpost";
 #include "webserver_json_post.h"
 #include "webserver_helper_funcs.h"
 #include <esp_netif.h>
+#include "esp32_ota.h"
+#include "esp_core_dump.h"
+#include "event_log.h"
 
 esp_err_t post_savebankconfig_json_handler(httpd_req_t *req, bool urlEncoded)
 {
@@ -30,7 +33,7 @@ esp_err_t post_savebankconfig_json_handler(httpd_req_t *req, bool urlEncoded)
 
                 if (GetKeyValue(httpbuf, "interpacketgap", &interpacketgap, urlEncoded))
                 {
-                    if (totalSeriesModules * totalBanks <= maximum_controller_cell_modules)
+                    if (totalBanks <= maximum_number_of_banks && totalSeriesModules * totalBanks <= maximum_controller_cell_modules)
                     {
                         mysettings.totalNumberOfSeriesModules = totalSeriesModules;
                         mysettings.totalNumberOfBanks = totalBanks;
@@ -143,10 +146,9 @@ Restart controller from web interface
 */
 esp_err_t post_restartcontroller_json_handler(httpd_req_t *req, bool urlEncoded)
 {
-    // Reboot!
-    ESP.restart();
-
-    return SendSuccess(req);
+    // Reply first so the web page can wait for the restart, then restart
+    SendSuccess(req);
+    ESP32Ota_RestartAfterReply("Restart Controller");
 }
 
 esp_err_t post_saveinfluxdbsetting_json_handler(httpd_req_t *req, bool urlEncoded)
@@ -358,6 +360,43 @@ esp_err_t post_savedisplaysetting_json_handler(httpd_req_t *req, bool urlEncoded
     {
     }
 
+    uint8_t sleepSeconds;
+    if (GetKeyValue(httpbuf, "TFTSleep", &sleepSeconds, urlEncoded) && sleepSeconds >= 15)
+    {
+        mysettings.tft_sleep_seconds = sleepSeconds;
+    }
+
+    uint8_t graphLabels;
+    if (GetKeyValue(httpbuf, "GraphLabels", &graphLabels, urlEncoded) && graphLabels <= 2)
+    {
+        mysettings.graph_labels = graphLabels;
+    }
+
+    // Friendly name is optional, an empty value clears it. Read into a larger buffer so a
+    // url encoded value is not truncated mid escape sequence, then limit to the stored size.
+    char friendlyName[(sizeof(mysettings.friendly_name) - 1) * 3 + 1];
+    if (GetTextFromKeyValue(httpbuf, "FriendlyName", friendlyName, sizeof(friendlyName), urlEncoded))
+    {
+        // Remove control characters
+        size_t o = 0;
+        for (size_t i = 0; friendlyName[i] != 0; i++)
+        {
+            if ((unsigned char)friendlyName[i] >= 0x20 && friendlyName[i] != 0x7F)
+                friendlyName[o++] = friendlyName[i];
+        }
+        friendlyName[o] = 0;
+
+        // Limit to 32 bytes, without cutting a UTF-8 multi-byte character in half
+        size_t maxLen = sizeof(mysettings.friendly_name) - 1;
+        if (strlen(friendlyName) > maxLen)
+        {
+            while (maxLen > 0 && ((unsigned char)friendlyName[maxLen] & 0xC0) == 0x80)
+                maxLen--;
+            friendlyName[maxLen] = 0;
+        }
+        strlcpy(mysettings.friendly_name, friendlyName, sizeof(mysettings.friendly_name));
+    }
+
     saveConfiguration();
 
     return SendSuccess(req);
@@ -388,6 +427,48 @@ esp_err_t post_resetcounters_json_handler(httpd_req_t *req, bool)
     }
 
     return SendFailure(req);
+}
+
+// Switch back to the firmware that was running before the last update, then restart
+esp_err_t post_swapfirmware_json_handler(httpd_req_t *req, bool)
+{
+    const char *error = nullptr;
+    if (!ESP32Ota_SwitchToPreviousFirmware(&error))
+    {
+        // An expected refusal (no previous firmware, update running ...) with a message for the web page
+        httpd_resp_set_type(req, "application/json");
+        setNoStoreCacheControl(req);
+        int len = snprintf(httpbuf, BUFSIZE, "{\"success\":false,\"message\":\"%s\"}", error);
+        return httpd_resp_send(req, httpbuf, len);
+    }
+
+    // Reply first so the web page can wait for the restart, then restart
+    SendSuccess(req);
+    ESP32Ota_RestartAfterReply("Switch to previous firmware");
+}
+
+// Clear the event log (a "log cleared" entry is added)
+esp_err_t post_clearevents_json_handler(httpd_req_t *req, bool)
+{
+    eventlog.Clear();
+    return SendSuccess(req);
+}
+
+// Erase the saved core dump (crash report) from flash
+esp_err_t post_erasecoredump_json_handler(httpd_req_t *req, bool)
+{
+    // Nothing saved is not an error, the end result is the same
+    if (esp_core_dump_image_check() == ESP_OK)
+    {
+        esp_err_t result = esp_core_dump_image_erase();
+        if (result != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Core dump erase failed [%x]", result);
+            return SendFailure(req);
+        }
+    }
+
+    return SendSuccess(req);
 }
 
 esp_err_t post_sdmount_json_handler(httpd_req_t *req, bool)
@@ -470,7 +551,7 @@ esp_err_t post_savechargeconfig_json_handler(httpd_req_t *req, bool urlEncoded)
     uint8_t temp;
 
     // If a user updates the charge config, reset the charging mode as well
-    rules.setChargingMode(ChargingMode::standard);
+    RequestChargingModeReset();
 
     if (GetKeyValue(httpbuf, "protocol", &temp, urlEncoded))
     {
@@ -494,6 +575,7 @@ esp_err_t post_savechargeconfig_json_handler(httpd_req_t *req, bool urlEncoded)
     GetKeyValue(httpbuf, "canbusbaud", &mysettings.canbusbaud, urlEncoded);
 
     GetKeyValue(httpbuf, "nominalbatcap", &mysettings.nominalbatcap, urlEncoded);
+    GetKeyValue(httpbuf, "nominalcellmv", &mysettings.nominalcellmv, urlEncoded);
     GetKeyValue(httpbuf, "cellminmv", &mysettings.cellminmv, urlEncoded);
     GetKeyValue(httpbuf, "cellmaxmv", &mysettings.cellmaxmv, urlEncoded);
     GetKeyValue(httpbuf, "kneemv", &mysettings.kneemv, urlEncoded);
@@ -1046,7 +1128,7 @@ esp_err_t post_saverules_json_handler(httpd_req_t *req, bool urlEncoded)
         int32_t tempint32;
         if (GetKeyValue(httpbuf, keyBuffer, &tempint32, urlEncoded))
         {
-            ESP_LOGD(TAG, "%s=%u", keyBuffer, tempint32);
+            ESP_LOGD(TAG, "%s=%i", keyBuffer, tempint32);
 
             mysettings.rulevalue[rule] = tempint32;
         }
@@ -1054,7 +1136,7 @@ esp_err_t post_saverules_json_handler(httpd_req_t *req, bool urlEncoded)
         snprintf(keyBuffer, sizeof(keyBuffer), "rule%ihyst", rule);
         if (GetKeyValue(httpbuf, keyBuffer, &tempint32, urlEncoded))
         {
-            ESP_LOGD(TAG, "%s=%u", keyBuffer, tempint32);
+            ESP_LOGD(TAG, "%s=%i", keyBuffer, tempint32);
 
             mysettings.rulehysteresis[rule] = tempint32;
         }
@@ -1073,7 +1155,7 @@ esp_err_t post_saverules_json_handler(httpd_req_t *req, bool urlEncoded)
         }
 
         // Reset state of rules after updating the new values
-        rules.resetAllRules();
+        RequestRulesReset();
     }
 
     saveConfiguration();
@@ -1202,6 +1284,55 @@ esp_err_t post_restoreconfig_json_handler(httpd_req_t *req, bool urlEncoded)
     return SendFailure(req);
 }
 
+// Delete a file from the SD card (the root folder only, never a folder)
+esp_err_t post_deletefile_json_handler(httpd_req_t *req, bool urlEncoded)
+{
+    if (_avrsettings.programmingModeEnabled || !_sd_card_installed)
+    {
+        return SendFailure(req);
+    }
+
+    char filename[128];
+    // Prepend "/"
+    filename[0] = '/';
+
+    if (!GetTextFromKeyValue(httpbuf, "filename", &filename[1], sizeof(filename) - 1, urlEncoded))
+    {
+        ESP_LOGE(TAG, "Unable to decode filename");
+        return SendFailure(req);
+    }
+
+    // A plain file name only: no folders, no way of climbing out of the root folder
+    if (filename[1] == 0 || strchr(&filename[1], '/') != nullptr || strchr(&filename[1], '\\') != nullptr ||
+        strstr(&filename[1], "..") != nullptr)
+    {
+        ESP_LOGE(TAG, "Delete file refused, bad name");
+        return SendFailure(req);
+    }
+
+    bool success = false;
+    if (hal.GetVSPIMutex())
+    {
+        File f = SD.open(filename, "r");
+        const bool isFile = f && !f.isDirectory();
+        f.close();
+
+        if (isFile)
+        {
+            success = SD.remove(filename);
+            ESP_LOGI(TAG, "Delete SD file %s, result=%u", filename, (uint8_t)success);
+        }
+        else
+        {
+            ESP_LOGE(TAG, "Delete file refused, %s is not a file", filename);
+        }
+
+        hal.ReleaseVSPIMutex();
+    }
+
+    return success ? SendSuccess(req) : SendFailure(req);
+}
+
 esp_err_t save_data_handler(httpd_req_t *req)
 {
     // ESP_LOGI(TAG, "JSON call");
@@ -1220,51 +1351,67 @@ esp_err_t save_data_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    std::array<std::string, 30> uri_array = {
-        "savebankconfig", "saventp", "saveglobalsetting",
-        "savemqtt", "saveinfluxdb",
-        "saveconfigtofile", "wificonfigtofile",
-        "savesetting", "restartcontroller", "saverules",
-        "savedisplaysetting", "savestorage", "resetcounters",
-        "sdmount", "sdunmount", "enableavrprog",
-        "disableavrprog", "avrprog", "savers485settings",
-        "savecurrentmon", "savecmbasic", "savecmadvanced",
-        "savecmrelay", "restoreconfig", "savechargeconfig",
-        "visibletiles", "dailyahreset", "setsoc",
-        "savenetconfig", "newhaapikey"};
+    // Lookup table lives in flash (const POD), not built on the stack per request
+    struct PostRoute
+    {
+        const char *name;
+        esp_err_t (*handler)(httpd_req_t *req, bool urlEncoded);
+    };
+    static const PostRoute routes[] = {
+            {"savebankconfig", post_savebankconfig_json_handler},
+            {"saventp", post_saventp_json_handler},
+            {"saveglobalsetting", post_saveglobalsetting_json_handler},
+            {"savemqtt", post_savemqtt_json_handler},
+            {"saveinfluxdb", post_saveinfluxdbsetting_json_handler},
+            {"saveconfigtofile", post_saveconfigurationtoflash_json_handler},
+            {"wificonfigtofile", post_savewificonfigtosdcard_json_handler},
+            {"savesetting", post_savesetting_json_handler},
+            {"restartcontroller", post_restartcontroller_json_handler},
+            {"saverules", post_saverules_json_handler},
+            {"savedisplaysetting", post_savedisplaysetting_json_handler},
+            {"savestorage", post_savestorage_json_handler},
+            {"resetcounters", post_resetcounters_json_handler},
+            {"erasecoredump", post_erasecoredump_json_handler},
+            {"clearevents", post_clearevents_json_handler},
+            {"swapfirmware", post_swapfirmware_json_handler},
+            {"sdmount", post_sdmount_json_handler},
+            {"sdunmount", post_sdunmount_json_handler},
+            {"enableavrprog", post_enableavrprog_json_handler},
+            {"disableavrprog", post_disableavrprog_json_handler},
+            {"avrprog", post_avrprog_json_handler},
+            {"savers485settings", post_savers485settings_json_handler},
+            {"savecurrentmon", post_savecurrentmon_json_handler},
+            {"savecmbasic", post_savecmbasic_json_handler},
+            {"savecmadvanced", post_savecmadvanced_json_handler},
+            {"savecmrelay", post_savecmrelay_json_handler},
+            {"restoreconfig", post_restoreconfig_json_handler},
+            {"deletefile", post_deletefile_json_handler},
+            {"savechargeconfig", post_savechargeconfig_json_handler},
+            {"visibletiles", post_visibletiles_json_handler},
+            {"dailyahreset", post_resetdailyahcount_json_handler},
+            {"setsoc", post_setsoc_json_handler},
+            {"savenetconfig", post_savenetconfig_json_handler},
+            {"newhaapikey", post_homeassistant_apikey_json_handler},
+    };
 
-    std::array<std::function<esp_err_t(httpd_req_t * req, bool urlEncoded)>, 30> func_ptr = {
-        post_savebankconfig_json_handler, post_saventp_json_handler, post_saveglobalsetting_json_handler,
-        post_savemqtt_json_handler, post_saveinfluxdbsetting_json_handler,
-        post_saveconfigurationtoflash_json_handler, post_savewificonfigtosdcard_json_handler,
-        post_savesetting_json_handler, post_restartcontroller_json_handler, post_saverules_json_handler,
-        post_savedisplaysetting_json_handler, post_savestorage_json_handler, post_resetcounters_json_handler,
-        post_sdmount_json_handler, post_sdunmount_json_handler, post_enableavrprog_json_handler,
-        post_disableavrprog_json_handler, post_avrprog_json_handler, post_savers485settings_json_handler,
-        post_savecurrentmon_json_handler, post_savecmbasic_json_handler, post_savecmadvanced_json_handler,
-        post_savecmrelay_json_handler, post_restoreconfig_json_handler, post_savechargeconfig_json_handler,
-        post_visibletiles_json_handler, post_resetdailyahcount_json_handler, post_setsoc_json_handler,
-        post_savenetconfig_json_handler, post_homeassistant_apikey_json_handler};
-
-    auto name = std::string(req->uri);
-
-    if (name.rfind("/post/", 0) == 0)
+    const char *name = req->uri;
+    if (strncmp(name, "/post/", 6) == 0)
     {
         // skip over first 6 characters "/post/" characters
-        name = name.substr(6);
+        name += 6;
     }
 
-    for (size_t i = 0; i < uri_array.size(); i++)
+    for (const auto &route : routes)
     {
-        if (name.compare(uri_array.at(i)) == 0)
+        if (strcmp(name, route.name) == 0)
         {
             // Found it
-            ESP_LOGI(TAG, "API post: %s", name.c_str());
-            return func_ptr.at(i)(req, urlEncoded);
+            ESP_LOGI(TAG, "API post: %s", name);
+            return route.handler(req, urlEncoded);
         }
     }
 
-    ESP_LOGE(TAG, "No API post match: %s", name.c_str());
+    ESP_LOGE(TAG, "No API post match: %s", name);
 
     return httpd_resp_send_500(req);
 }

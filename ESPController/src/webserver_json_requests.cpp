@@ -4,12 +4,14 @@ static constexpr const char *const TAG = "diybms-webreq";
 #include "webserver.h"
 #include "webserver_helper_funcs.h"
 #include "webserver_json_requests.h"
+#include "event_log.h"
 #include <esp_netif.h>
 #include <esp_wifi.h>
 extern "C"
 {
 #include "esp_core_dump.h"
 }
+#include "esp32_ota.h"
 
 esp_err_t content_handler_avrstorage(httpd_req_t *req)
 {
@@ -137,9 +139,33 @@ esp_err_t content_handler_rs485settings(httpd_req_t *req)
   return httpd_resp_send(req, httpbuf, bufferused);
 }
 
+// Copy a string into dst as the body of a JSON string (no quotes), escaping " and \ and dropping control
+// characters.  Returns the bytes written, dst is always null terminated.  Stops when dst is nearly full.
+static size_t appendJsonEscaped(char *dst, size_t room, const char *src)
+{
+  size_t used = 0;
+  for (; *src != 0 && used + 3 < room; src++)
+  {
+    const char c = *src;
+    if (c == '"' || c == '\\')
+    {
+      dst[used++] = '\\';
+      dst[used++] = c;
+    }
+    else if ((uint8_t)c >= 0x20)
+    {
+      dst[used++] = c;
+    }
+  }
+  dst[used] = 0;
+  return used;
+}
+
+// Lists the files (not folders) in a directory as JSON objects {"n":"name","s":sizeBytes}, followed by null
 int fileSystemListDirectory(httpd_req_t *r, char *buffer, size_t bufferLen, fs::FS &fs, const char *dirname, uint8_t)
 {
-  // This needs to check for buffer overrun as too many files are likely to exceed the buffer capacity
+  // Worst case size of one entry: a 255 character name where every character is escaped, plus the rest
+  static constexpr size_t ENTRY_MAX = 600;
   int bufferused = 0;
   File root = fs.open(dirname);
   if (!root)
@@ -153,7 +179,6 @@ int fileSystemListDirectory(httpd_req_t *r, char *buffer, size_t bufferLen, fs::
     return 0;
   }
 
-  uint32_t filecounter = 0;
   File file = root.openNextFile();
   while (file)
   {
@@ -163,18 +188,19 @@ int fileSystemListDirectory(httpd_req_t *r, char *buffer, size_t bufferLen, fs::
     }
     else
     {
-      bufferused += snprintf(&buffer[bufferused], bufferLen - bufferused, "\"%s\",", file.name());
-      filecounter++;
+      if (bufferLen - bufferused < ENTRY_MAX)
+      {
+        // Not enough room left for another entry, send what we have
+        httpd_resp_send_chunk(r, buffer, bufferused);
+        bufferused = 0;
+      }
+
+      bufferused += snprintf(&buffer[bufferused], bufferLen - bufferused, "{\"n\":\"");
+      bufferused += appendJsonEscaped(&buffer[bufferused], bufferLen - bufferused, file.name());
+      bufferused += snprintf(&buffer[bufferused], bufferLen - bufferused, "\",\"s\":%u},", (unsigned)file.size());
     }
 
     file = root.openNextFile();
-
-    if (filecounter > 50)
-    {
-      // Flush http buffer every X files to prevent overflows
-      httpd_resp_send_chunk(r, buffer, bufferused);
-      bufferused = 0;
-    }
   }
 
   // Trailing null to cope with trailing ','
@@ -191,6 +217,11 @@ esp_err_t content_handler_diagnostic(httpd_req_t *req)
 esp_err_t content_handler_history(httpd_req_t *req)
 {
   return history.GenerateJSON(req, httpbuf, BUFSIZE);
+}
+
+esp_err_t content_handler_events(httpd_req_t *req)
+{
+  return eventlog.GenerateJSON(req, httpbuf, BUFSIZE);
 }
 
 esp_err_t content_handler_storage(httpd_req_t *req)
@@ -256,6 +287,9 @@ esp_err_t content_handler_storage(httpd_req_t *req)
 
   bufferused = 0;
   bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"("total":%u,"used":%u,"files":[)", flash_totalkilobytes, flash_usedkilobytes);
+  // Send the start now, the listing sends its own chunks when the buffer fills up
+  httpd_resp_send_chunk(req, httpbuf, bufferused);
+  bufferused = 0;
   bufferused += fileSystemListDirectory(req, &httpbuf[bufferused], BUFSIZE - bufferused, LittleFS, "/", 0);
   bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "]}}}");
 
@@ -348,8 +382,7 @@ esp_err_t content_handler_coredumpdownloadfile(httpd_req_t *req)
         ESP_ERROR_CHECK_WITHOUT_ABORT(httpd_resp_send_chunk(req, httpbuf, 256));
       }
 
-      // After download, erase the core dump from flash
-      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_core_dump_image_erase());
+      // The core dump is left in flash, it is erased separately (POST /post/erasecoredump)
 
       // Indicate last chunk (zero byte length)
       return httpd_resp_send_chunk(req, httpbuf, 0);
@@ -511,6 +544,47 @@ esp_err_t content_handler_modules(httpd_req_t *req)
           valid = true;
         }
       }
+
+      // r=1 : force a fresh read of the module settings (e.g. after swapping a module)
+      char refresh[4];
+      if (valid && httpd_query_key_value(buf, "r", refresh, sizeof(refresh)) == ESP_OK && refresh[0] == '1')
+      {
+        cmi[c].settingsCached = false;
+        cmi[c].voltageSinceSettings = false;
+      }
+
+      // s=N : start a calibration capture. Queue N voltage requests for this module in one go,
+      // every voltage reply of this module (including the regular polling) is stored in calibCapture.
+      char sample[4];
+      if (valid && httpd_query_key_value(buf, "s", sample, sizeof(sample)) == ESP_OK)
+      {
+        int n = atoi(sample);
+        if (n > CALIB_CAPTURE_MAX)
+        {
+          n = CALIB_CAPTURE_MAX;
+        }
+        if (n > 0)
+        {
+          calibCapture.module = 0xFF;
+          calibCapture.count = 0;
+          calibCapture.wanted = (uint8_t)n;
+          calibCapture.module = c;
+
+          // The request queue blocks when full, which would stall the web server.
+          // Only queue what fits and leave some room for the regular polling, the capture
+          // also records the regular voltage replies so it still fills up.
+          const int reserve = 5;
+          int spaces = (int)prg.queueSpaces() - reserve;
+          if (n > spaces)
+          {
+            n = spaces;
+          }
+          for (int i = 0; i < n; i++)
+          {
+            prg.sendCellVoltageRequest(c, c);
+          }
+        }
+      }
     }
   }
 
@@ -534,8 +608,21 @@ esp_err_t content_handler_modules(httpd_req_t *req)
   settings["module"] = m;
   settings["id"] = c;
   settings["ver"] = cmi[c].BoardVersionNumber;
+  settings["yearweek"] = cmi[c].CodeYearWeek;
   settings["code"] = cmi[c].CodeVersionNumber;
   settings["Cached"] = cmi[c].settingsCached;
+  // Ready for calibration: settings are fresh and a voltage reading arrived afterwards
+  settings["Ready"] = cmi[c].settingsCached && cmi[c].voltageSinceSettings;
+  settings["mV"] = cmi[c].voltagemV;
+  if (calibCapture.module == c)
+  {
+    // Readings collected so far by the calibration capture
+    JsonArray cap = settings["cap"].to<JsonArray>();
+    for (uint8_t i = 0; i < calibCapture.count && i < CALIB_CAPTURE_MAX; i++)
+    {
+      cap.add(calibCapture.mV[i]);
+    }
+  }
 
   if (cmi[c].settingsCached)
   {
@@ -604,6 +691,7 @@ esp_err_t content_handler_chargeconfig(httpd_req_t *req)
   settings["canbusbaud"] = mysettings.canbusbaud;
   settings["equip_addr"] = mysettings.canbus_equipment_addr;
   settings["nominalbatcap"] = mysettings.nominalbatcap;
+  settings["nominalcellmv"] = mysettings.nominalcellmv;
 
   settings["expectedlifetime_cycles"] = mysettings.soh_lifetime_battery_cycles;
   settings["eol_capacity"] = mysettings.soh_eol_capacity;
@@ -1012,6 +1100,15 @@ esp_err_t content_handler_monitor2(httpd_req_t *req)
 
     bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"(,"time100":%u,"time20":%u,"time10":%u)", time100, time20, time10);
 
+    bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"(,"nomremainkwh":%.2f)", NominalRemainingKwh(mysettings, currentMonitor.stateofcharge));
+
+    // Onboard current monitor only: time of the last full charge (0 = clock was not set) and the most mAh used since then
+    if (mysettings.currentMonitoringDevice == CurrentMonitorDevice::DIYBMS_CURRENT_MON_INTERNAL && currentmon_internal.full_charge_known())
+    {
+      bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"(,"lastfull":%u,"maxusedmah":%u)",
+                             currentmon_internal.last_full_charge_time(), currentmon_internal.max_milliamphour_used_since_full());
+    }
+
     bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "}");
   }
   else
@@ -1145,7 +1242,7 @@ esp_err_t content_handler_monitor2(httpd_req_t *req)
     if (i)
       bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, ",");
 
-    if (cmi[i].valid && cmi[i].internalTemp != -40)
+    if (cmi[i].valid && cmi[i].internalTemp != TEMPERATURE_NOT_AVAILABLE)
     {
       bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "%i", cmi[i].internalTemp);
     }
@@ -1170,7 +1267,7 @@ esp_err_t content_handler_monitor2(httpd_req_t *req)
     if (i)
       bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, ",");
 
-    if (cmi[i].valid && cmi[i].externalTemp != -40)
+    if (cmi[i].valid && cmi[i].externalTemp != TEMPERATURE_NOT_AVAILABLE)
     {
       bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "%i", cmi[i].externalTemp);
     }
@@ -1340,11 +1437,12 @@ esp_err_t ha_handler(httpd_req_t *req)
   if (mysettings.currentMonitoringEnabled && currentMonitor.validReadings)
   {
     bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused,
-                           R"(,"c":%.4f,"v":%.4f,"pwr":%.2f,"soc":%.2f)",
+                           R"(,"c":%.4f,"v":%.4f,"pwr":%.2f,"soc":%.2f,"nomremainkwh":%.2f)",
                            currentMonitor.modbus.current,
                            currentMonitor.modbus.voltage,
                            currentMonitor.modbus.power,
-                           currentMonitor.stateofcharge);
+                           currentMonitor.stateofcharge,
+                           NominalRemainingKwh(mysettings, currentMonitor.stateofcharge));
   }
 
   if (mysettings.protocol != ProtocolEmulation::EMULATION_DISABLED && mysettings.dynamiccharge)
@@ -1371,53 +1469,56 @@ esp_err_t api_handler(httpd_req_t *req)
     return ESP_FAIL;
   }
 
-  const std::array<std::string, 16> uri_array = {
-      "monitor2", "monitor3", "integration",
-      "settings", "rules", "rs485settings",
-      "currentmonitor", "avrstatus", "modules",
-      "identifyModule", "storage", "avrstorage",
-      "chargeconfig", "tileconfig", "history",
-      "diagnostic"};
+  // Lookup table lives in flash (const POD), not built on the stack per request
+  struct ApiRoute
+  {
+    const char *name;
+    esp_err_t (*handler)(httpd_req_t *req);
+  };
+  static const ApiRoute routes[] = {
+      {"monitor2", content_handler_monitor2},
+      {"monitor3", content_handler_monitor3},
+      {"integration", content_handler_integration},
+      {"settings", content_handler_settings},
+      {"rules", content_handler_rules},
+      {"rs485settings", content_handler_rs485settings},
+      {"currentmonitor", content_handler_currentmonitor},
+      {"avrstatus", content_handler_avrstatus},
+      {"modules", content_handler_modules},
+      {"identifyModule", content_handler_identifymodule},
+      {"storage", content_handler_storage},
+      {"avrstorage", content_handler_avrstorage},
+      {"chargeconfig", content_handler_chargeconfig},
+      {"tileconfig", content_handler_tileconfig},
+      {"history", content_handler_history},
+      {"events", content_handler_events},
+      {"diagnostic", content_handler_diagnostic},
+      {"otastatus", ESP32Ota_StatusHandler},
+  };
 
-  const std::array<std::function<esp_err_t(httpd_req_t * req)>, 16> func_ptr = {
-      content_handler_monitor2, content_handler_monitor3, content_handler_integration,
-      content_handler_settings, content_handler_rules, content_handler_rs485settings,
-      content_handler_currentmonitor, content_handler_avrstatus, content_handler_modules,
-      content_handler_identifymodule, content_handler_storage, content_handler_avrstorage,
-      content_handler_chargeconfig, content_handler_tileconfig, content_handler_history,
-      content_handler_diagnostic};
-
-  // Ensure arrays are equal length
-  assert(uri_array.size() == func_ptr.size());
-
-  auto name = std::string(req->uri);
-  if (name.rfind("/api/", 0) == 0)
+  const char *uri = req->uri;
+  if (strncmp(uri, "/api/", 5) == 0)
   {
     // skip over first 5 characters "/api/" characters
-    name = name.substr(5);
+    uri += 5;
   }
 
   // Don't forget URLs can have a querystring attached to them!
-  auto questionmark = name.find("?", 0);
-  if (questionmark > 0)
-  {
-    // Strip string at querystring
-    name = name.substr(0, questionmark);
-  }
+  size_t namelen = strcspn(uri, "?");
 
-  for (size_t i = 0; i < uri_array.size(); i++)
+  for (const auto &route : routes)
   {
-    if (name.compare(uri_array.at(i)) == 0)
+    if (strlen(route.name) == namelen && strncmp(uri, route.name, namelen) == 0)
     {
       // Found it
-      ESP_LOGI(TAG, "API call: %s", name.c_str());
+      ESP_LOGI(TAG, "API call: %.*s", (int)namelen, uri);
       httpd_resp_set_type(req, "application/json");
       setNoStoreCacheControl(req);
-      return func_ptr.at(i)(req);
+      return route.handler(req);
     }
   }
 
-  ESP_LOGE(TAG, "No API match: %s", name.c_str());
+  ESP_LOGE(TAG, "No API match: %s", uri);
 
   return httpd_resp_send_500(req);
 }

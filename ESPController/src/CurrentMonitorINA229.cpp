@@ -36,33 +36,46 @@ void CurrentMonitorINA229::CalculateLSB()
     // in above - click COG icon top left.
     // https://e2e.ti.com/support/amplifiers-group/amplifiers/f/amplifiers-forum/1034569/ina228-accumulated-energy-and-charge-is-wrong
 
-    // 150A/50mV shunt =   full_scale_current= 150.00A / 50.00 * 40.96 = 122.88 AMPS
-    //                     RSHUNT = (50 / 1000) / 150 = 0.00033333333
-    //                     CURRENT_LSB = 150/ 524288 = 0.000286102294921875
-    //                     R_SHUNT_CAL = 52428800000*0.000286102294921875*0.00033333333 = 4999.999 = 5000
-
-    // 300A/75mV shunt =   full_scale_current= 300.00A / 75.00 * 40.96 = 163.84 AMPS
-    //                     RSHUNT = (75 / 1000) / 163.84 = 0.000457763671875
-    //                     CURRENT_LSB = 163.84/ 524288 = 2.648162841796875e-4
-    //                     R_SHUNT_CAL = 52428800000*0.00057220458984375*0.00025 = 7499.9922688 = 7500
-
-    // Calculate CURRENT_LSB and R_SHUNT_CAL values
-    // registers.full_scale_current = ((float)registers.shunt_max_current / (float)registers.shunt_millivolt) * full_scale_adc;
-    registers.RSHUNT = ((float)registers.shunt_millivolt / 1000.0F) / (float)registers.shunt_max_current;
-    registers.CURRENT_LSB = registers.shunt_max_current / (float)0x80000;
-    registers.R_SHUNT_CAL = 4L * (13107200000L * registers.CURRENT_LSB * registers.RSHUNT);
-
-    ESP_LOGI(TAG, "RSHUNT=%.8f, CURRENT_LSB=%.8f, R_SHUNT_CAL=%u", registers.RSHUNT, registers.CURRENT_LSB, registers.R_SHUNT_CAL);
-
-    // Will the full scale current be over the 40.96mV range the ADC can handle?
-    if (((float)registers.shunt_max_current * registers.RSHUNT * 1000.0) > full_scale_adc)
+    // CURRENT is a 20-bit two's complement register (datasheet table 7-12), so it holds
+    // +-2^19 x CURRENT_LSB.  Size CURRENT_LSB to the current at the ADC's full scale
+    // (163.84mV across the shunt), not to the shunt's rating: sized to the rating, any
+    // current over the rating overflowed CURRENT (MATHOF) although the ADC could measure it,
+    // and corrupted the CHARGE accumulation.
+    //
+    //   CURRENT_LSB = (full_scale_adc / RSHUNT) / 2^19                         (equation 3)
+    //   SHUNT_CAL   = 13107.2e6 x CURRENT_LSB x RSHUNT                        (equation 2)
+    //               = 13107.2e6 x 0.16384 / 2^19 = 4096 for every shunt
+    //
+    // 4096 is also what firmware on the 40.96mV range used for every shunt over 40.96mV
+    // (4 x 13107.2e6 x 0.04096 / 2^19), so a saved calibration means the same in both.
+    //
+    // 150A/50mV shunt:  RSHUNT = 0.000333333, max measurable 491.52A, CURRENT_LSB = 0.9375mA
+    // 500A/150mV shunt: RSHUNT = 0.0003,      max measurable 546.13A, CURRENT_LSB = 1.0417mA
+    if (registers.shunt_millivolt == 0 || registers.shunt_max_current == 0)
     {
-        float true_max_current = ((float)registers.shunt_max_current / (float)registers.shunt_millivolt) * full_scale_adc;
-        ESP_LOGW(TAG, "WARNING: True Max Current Measurable %.2f Amps", true_max_current);
+        // Nothing sensible to calculate - zero SHUNT_CAL makes the chip report zero current
+        ESP_LOGE(TAG, "Invalid shunt %uA/%umV", registers.shunt_max_current, registers.shunt_millivolt);
+        registers.RSHUNT = 0;
+        registers.CURRENT_LSB = 0;
+        registers.R_SHUNT_CAL = 0;
+        return;
+    }
 
-        registers.CURRENT_LSB = true_max_current / (float)0x80000;
-        registers.R_SHUNT_CAL = 4L * (13107200000L * registers.CURRENT_LSB * registers.RSHUNT);
-        ESP_LOGI(TAG, "RECALC: RSHUNT=%.8f, CURRENT_LSB=%.8f, R_SHUNT_CAL=%u", registers.RSHUNT, registers.CURRENT_LSB, registers.R_SHUNT_CAL);
+    registers.RSHUNT = ((float)registers.shunt_millivolt / 1000.0F) / (float)registers.shunt_max_current;
+
+    const double max_measurable_current = ((double)full_scale_adc / 1000.0) / (double)registers.RSHUNT;
+    registers.CURRENT_LSB = (float)(max_measurable_current / 524288.0);
+
+    // Round rather than truncate - float error put some shunts one count low (0.07%)
+    registers.R_SHUNT_CAL = (uint16_t)lround(13107.2e6 * (double)registers.CURRENT_LSB * (double)registers.RSHUNT) & SHUNT_CAL_MASK;
+
+    ESP_LOGI(TAG, "RSHUNT=%.8f, CURRENT_LSB=%.8f, R_SHUNT_CAL=%u, max measurable %.2fA",
+             registers.RSHUNT, registers.CURRENT_LSB, registers.R_SHUNT_CAL, max_measurable_current);
+
+    if (registers.shunt_millivolt > full_scale_adc)
+    {
+        ESP_LOGW(TAG, "WARNING: %umV shunt is beyond the ADC range, max current measurable %.2f Amps",
+                 registers.shunt_millivolt, max_measurable_current);
     }
 
     // Deliberately reduce calibration by 2.5%, which appears to be the loses seen in the current monitor circuit design
@@ -287,29 +300,41 @@ int32_t CurrentMonitorINA229::readInt20(INA_REGISTER r)
 // Shunt voltage in MILLIVOLTS mV
 float CurrentMonitorINA229::ShuntVoltage()
 {
-    // 78.125 nV/LSB when ADCRANGE = 1
+    // 312.5 nV/LSB when ADCRANGE = 0
     // Differential voltage measured across the shunt output. Two's complement value.
     // 20 bit value max = 1048575
     int32_t vshunt = readInt20(INA_REGISTER::VSHUNT);
-    return (float)(((int64_t)vshunt) * 78125UL) / 1000000000.0;
+    return (float)(((int64_t)vshunt) * 312500UL) / 1000000000.0;
 }
 
 void CurrentMonitorINA229::TakeReadings()
 {
     voltage = BusVoltage();
     current = Current();
-    power = Power();
 
     // https://github.com/stuartpittaway/diyBMSv4ESP32/issues/240
-    // INA229 is reported to have poor calculation of power at low levels
-    // this workaround overrides the power value below 200W
-    auto pow_val = voltage * abs(current);
-    ESP_LOGD(TAG, "V=%.4f, I=%.4f, P=%.2f, Calc_P=%.2f", voltage, current, power, pow_val);
-    if (pow_val < 200) { power = pow_val; }
+    // The chip's own POWER register is specified against full scale rather than against the
+    // reading - PTME +-0.5% - so its error is a fixed number of watts and swamps a small
+    // reading.  Bus voltage and shunt voltage are specified against the reading, at +-0.05%
+    // gain, so their product is the better figure everywhere, not just below 200W.
+    power = voltage * abs(current);
+    ESP_LOGD(TAG, "V=%.4f, I=%.4f, P=%.2f", voltage, current, power);
 
     temperature = DieTemperature();
     SOC = CalculateSOC();
     CalculateAmpHourCounts();
+}
+
+// Net charge (mAh) taken out of the battery since it was last fully charged, from the Amp hour counters.
+// At a full charge SetSOC(10000) sets the counters so that (in x efficiency) - out = battery capacity,
+// so what has left the battery since then is the capacity less the current (in x efficiency) - out.
+// Unlike the SoC this is not limited to 0..100%, and it does not depend on the capacity setting other
+// than as the starting point (change the capacity and this is wrong until the next full charge).
+uint32_t CurrentMonitorINA229::MilliAmpHourUsedSinceFull() const
+{
+    const float milliamphour_in_scaled = ((float)milliamphour_in / 100.0F) * registers.charge_efficiency_factor;
+    const float used = 1000.0F * (float)registers.batterycapacity_amphour - (milliamphour_in_scaled - (float)milliamphour_out);
+    return used > 0 ? (uint32_t)(used + 0.5F) : 0;
 }
 
 uint16_t CurrentMonitorINA229::CalculateSOC() const
@@ -406,12 +431,30 @@ void CurrentMonitorINA229::CalculateAmpHourCounts()
             ResetChargeEnergyRegisters();
             last_charge_coulombs = 0;
             SetSOC(10000);
+
+            // This repeats on every reading for as long as the battery stays fully charged (absorb), so the
+            // time keeps moving on until the charge tails off, or the battery starts to discharge.
+            time_t now;
+            time(&now);
+            // Before the clock is set (NTP) the time is around 1970, store zero = unknown
+            lastFullChargeTime = (now >= 1577836800) ? (uint32_t)now : 0;
+            fullChargeKnown = true;
+            maxUsedSinceFull = 0;
         }
     }
     else
     {
         // Voltage or current is out side of monitoring limits, so set timer to now + 3 minutes
         soc_reset_time = esp_timer_get_time() + (3 * 60000000L);
+    }
+
+    if (fullChargeKnown)
+    {
+        const uint32_t used = MilliAmpHourUsedSinceFull();
+        if (used > maxUsedSinceFull)
+        {
+            maxUsedSinceFull = used;
+        }
     }
 }
 
@@ -451,11 +494,20 @@ bool CurrentMonitorINA229::Configure(uint16_t shuntmv,
 
     CalculateLSB();
 
-    if (shuntcal != 0 && registers.R_SHUNT_CAL != shuntcal)
+    // Are we trying to override the calculated SHUNT_CAL value (calibration trim)?
+    if (shuntcal != 0 && registers.R_SHUNT_CAL != 0 && registers.R_SHUNT_CAL != shuntcal)
     {
-        ESP_LOGI(TAG, "Override SHUNT_CAL from %u to %u", registers.R_SHUNT_CAL, shuntcal);
-        // Are we trying to override the default SHUNT_CAL value?
-        registers.R_SHUNT_CAL = shuntcal;
+        const float trim = ((float)shuntcal / (float)registers.R_SHUNT_CAL) - 1.0F;
+
+        if ((shuntcal & ~SHUNT_CAL_MASK) != 0 || fabsf(trim) > SHUNT_CAL_MAX_TRIM)
+        {
+            ESP_LOGW(TAG, "Ignoring SHUNT_CAL override %u, too far from calculated %u", shuntcal, registers.R_SHUNT_CAL);
+        }
+        else
+        {
+            ESP_LOGI(TAG, "Override SHUNT_CAL from %u to %u", registers.R_SHUNT_CAL, shuntcal);
+            registers.R_SHUNT_CAL = shuntcal;
+        }
     }
 
     // This is not enabled by default
@@ -464,22 +516,27 @@ bool CurrentMonitorINA229::Configure(uint16_t shuntmv,
     registers.R_SHUNT_TEMPCO = shunttempcoefficient & 0x3FFF;
 
     // Shunt Over Limit (current limit) = overcurrent protection
-    registers.R_SOVL = ConvertTo2sComp((((float)overcurrentlimit / 100.0F) * 1000.0F / 1.25F) * full_scale_adc / registers.shunt_max_current);
+    registers.R_SOVL = ConvertTo2sComp(shunt_limit_register(overcurrentlimit));
     // Shunt UNDER Limit (under current limit) = undercurrent protection
-    registers.R_SUVL = ConvertTo2sComp((((float)undercurrentlimit / 100.0F) * 1000.0F / 1.25F) * full_scale_adc / registers.shunt_max_current);
+    registers.R_SUVL = ConvertTo2sComp(shunt_limit_register(undercurrentlimit));
     // Bus Overvoltage (overvoltage protection).
     registers.R_BOVL = ConvertTo2sComp(((float)overvoltagelimit / 100.0F) / 0.003125F);
     // Bus under voltage protection
     registers.R_BUVL = ConvertTo2sComp(((float)undervoltagelimit / 100.0F) / 0.003125F);
-    // temperature limit
-    registers.R_TEMP_LIMIT = (int16_t)temperaturelimit / (float)0.0078125;
+    // Temperature limit, two's complement at 7.8125m°C/LSB (datasheet table 7-21).  Go through
+    // a signed integer - converting a negative float straight to uint16_t is undefined.
+    long templimit = lround((float)temperaturelimit / 0.0078125F);
+    templimit = constrain(templimit, (long)INT16_MIN + 1, (long)INT16_MAX);
+    registers.R_TEMP_LIMIT = ConvertTo2sComp((int16_t)templimit);
 
-    // Default Power limit = 5kW
-    registers.R_PWR_LIMIT = (uint16_t)((float)overpowerlimit / 256.0F / 3.2F / registers.CURRENT_LSB);
+    // Power limit, unsigned at 256 x the POWER register LSB (datasheet table 7-22).  Clamp so
+    // a large limit cannot wrap round to a small one.
+    float pwrlimit = (registers.CURRENT_LSB > 0) ? (float)overpowerlimit / 256.0F / 3.2F / registers.CURRENT_LSB : (float)UINT16_MAX;
+    registers.R_PWR_LIMIT = (pwrlimit <= 0) ? 0 : (pwrlimit >= (float)UINT16_MAX) ? UINT16_MAX : (uint16_t)lroundf(pwrlimit);
 
     // ESP_LOGI(TAG, "undercurrentlimit=%f, R_SUVL=%u", ((float)undercurrentlimit / 100.0F), registers.R_SUVL);
 
-    registers.R_CONFIG = _BV(4); // ADCRANGE = 40.96mV scale
+    registers.R_CONFIG = 0; // ADCRANGE = 0 = 163.84mV scale
 
     if (TemperatureCompEnabled)
     {
