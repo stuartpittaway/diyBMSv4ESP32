@@ -139,9 +139,33 @@ esp_err_t content_handler_rs485settings(httpd_req_t *req)
   return httpd_resp_send(req, httpbuf, bufferused);
 }
 
+// Copy a string into dst as the body of a JSON string (no quotes), escaping " and \ and dropping control
+// characters.  Returns the bytes written, dst is always null terminated.  Stops when dst is nearly full.
+static size_t appendJsonEscaped(char *dst, size_t room, const char *src)
+{
+  size_t used = 0;
+  for (; *src != 0 && used + 3 < room; src++)
+  {
+    const char c = *src;
+    if (c == '"' || c == '\\')
+    {
+      dst[used++] = '\\';
+      dst[used++] = c;
+    }
+    else if ((uint8_t)c >= 0x20)
+    {
+      dst[used++] = c;
+    }
+  }
+  dst[used] = 0;
+  return used;
+}
+
+// Lists the files (not folders) in a directory as JSON objects {"n":"name","s":sizeBytes}, followed by null
 int fileSystemListDirectory(httpd_req_t *r, char *buffer, size_t bufferLen, fs::FS &fs, const char *dirname, uint8_t)
 {
-  // This needs to check for buffer overrun as too many files are likely to exceed the buffer capacity
+  // Worst case size of one entry: a 255 character name where every character is escaped, plus the rest
+  static constexpr size_t ENTRY_MAX = 600;
   int bufferused = 0;
   File root = fs.open(dirname);
   if (!root)
@@ -155,7 +179,6 @@ int fileSystemListDirectory(httpd_req_t *r, char *buffer, size_t bufferLen, fs::
     return 0;
   }
 
-  uint32_t filecounter = 0;
   File file = root.openNextFile();
   while (file)
   {
@@ -165,18 +188,19 @@ int fileSystemListDirectory(httpd_req_t *r, char *buffer, size_t bufferLen, fs::
     }
     else
     {
-      bufferused += snprintf(&buffer[bufferused], bufferLen - bufferused, "\"%s\",", file.name());
-      filecounter++;
+      if (bufferLen - bufferused < ENTRY_MAX)
+      {
+        // Not enough room left for another entry, send what we have
+        httpd_resp_send_chunk(r, buffer, bufferused);
+        bufferused = 0;
+      }
+
+      bufferused += snprintf(&buffer[bufferused], bufferLen - bufferused, "{\"n\":\"");
+      bufferused += appendJsonEscaped(&buffer[bufferused], bufferLen - bufferused, file.name());
+      bufferused += snprintf(&buffer[bufferused], bufferLen - bufferused, "\",\"s\":%u},", (unsigned)file.size());
     }
 
     file = root.openNextFile();
-
-    if (filecounter > 50)
-    {
-      // Flush http buffer every X files to prevent overflows
-      httpd_resp_send_chunk(r, buffer, bufferused);
-      bufferused = 0;
-    }
   }
 
   // Trailing null to cope with trailing ','
@@ -263,6 +287,9 @@ esp_err_t content_handler_storage(httpd_req_t *req)
 
   bufferused = 0;
   bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, R"("total":%u,"used":%u,"files":[)", flash_totalkilobytes, flash_usedkilobytes);
+  // Send the start now, the listing sends its own chunks when the buffer fills up
+  httpd_resp_send_chunk(req, httpbuf, bufferused);
+  bufferused = 0;
   bufferused += fileSystemListDirectory(req, &httpbuf[bufferused], BUFSIZE - bufferused, LittleFS, "/", 0);
   bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "]}}}");
 

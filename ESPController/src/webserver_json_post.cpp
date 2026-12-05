@@ -1284,6 +1284,55 @@ esp_err_t post_restoreconfig_json_handler(httpd_req_t *req, bool urlEncoded)
     return SendFailure(req);
 }
 
+// Delete a file from the SD card (the root folder only, never a folder)
+esp_err_t post_deletefile_json_handler(httpd_req_t *req, bool urlEncoded)
+{
+    if (_avrsettings.programmingModeEnabled || !_sd_card_installed)
+    {
+        return SendFailure(req);
+    }
+
+    char filename[128];
+    // Prepend "/"
+    filename[0] = '/';
+
+    if (!GetTextFromKeyValue(httpbuf, "filename", &filename[1], sizeof(filename) - 1, urlEncoded))
+    {
+        ESP_LOGE(TAG, "Unable to decode filename");
+        return SendFailure(req);
+    }
+
+    // A plain file name only: no folders, no way of climbing out of the root folder
+    if (filename[1] == 0 || strchr(&filename[1], '/') != nullptr || strchr(&filename[1], '\\') != nullptr ||
+        strstr(&filename[1], "..") != nullptr)
+    {
+        ESP_LOGE(TAG, "Delete file refused, bad name");
+        return SendFailure(req);
+    }
+
+    bool success = false;
+    if (hal.GetVSPIMutex())
+    {
+        File f = SD.open(filename, "r");
+        const bool isFile = f && !f.isDirectory();
+        f.close();
+
+        if (isFile)
+        {
+            success = SD.remove(filename);
+            ESP_LOGI(TAG, "Delete SD file %s, result=%u", filename, (uint8_t)success);
+        }
+        else
+        {
+            ESP_LOGE(TAG, "Delete file refused, %s is not a file", filename);
+        }
+
+        hal.ReleaseVSPIMutex();
+    }
+
+    return success ? SendSuccess(req) : SendFailure(req);
+}
+
 esp_err_t save_data_handler(httpd_req_t *req)
 {
     // ESP_LOGI(TAG, "JSON call");
@@ -1336,6 +1385,7 @@ esp_err_t save_data_handler(httpd_req_t *req)
             {"savecmadvanced", post_savecmadvanced_json_handler},
             {"savecmrelay", post_savecmrelay_json_handler},
             {"restoreconfig", post_restoreconfig_json_handler},
+            {"deletefile", post_deletefile_json_handler},
             {"savechargeconfig", post_savechargeconfig_json_handler},
             {"visibletiles", post_visibletiles_json_handler},
             {"dailyahreset", post_resetdailyahcount_json_handler},

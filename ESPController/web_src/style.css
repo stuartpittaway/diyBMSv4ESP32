@@ -529,3 +529,4 @@ form input[type='checkbox'],form input[type='checkbox']::before{transition:none}
 .prog.busy>div{background-image:repeating-linear-gradient(135deg,var(--progress-1),var(--progress-2) 10px,var(--progress-3) 10px,var(--progress-3) 20px);background-size:56.57px 56.57px;animation:progstripes 1s linear infinite;min-width:40px}
 @media (prefers-reduced-motion:reduce){.prog>div{transition:none}.prog.busy>div{animation:none}}
 .note{font-size:.85em;color:var(--text-muted)}
+#sdcardfiles .filesize,#flashfiles .filesize{color:var(--text-muted);font-size:.85em;margin:0 8px 0 4px}

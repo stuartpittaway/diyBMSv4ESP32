@@ -416,18 +416,53 @@ function renderFileList(list, files, storageType, location, isRestorable) {
     if (!files) {
         return;
     }
-    $.each(files, function (index, name) {
-        if (name == null) {
+    $.each(files, function (index, file) {
+        if (file == null) {
             return;
         }
+        // Each file is {n: name, s: size in bytes}
+        const name = file.n;
         let li = $("<li>");
         $("<a>").attr("href", "download?type=" + storageType + "&file=" + encodeURI(name)).text(name).appendTo(li);
+        $("<span>").addClass("filesize").text(" " + fileSizeText(file.s)).appendTo(li);
         if (isRestorable(name)) {
             $("<button>").attr("type", "button").addClass("small").text("Restore")
                 .on("click", function () { restoreconfig(location, name); })
                 .appendTo(li);
         }
+        // Files can only be deleted from the SD card
+        if (storageType === "sdcard") {
+            $("<button>").attr("type", "button").addClass("small").text("Delete")
+                .on("click", function () { deletesdfile(name); })
+                .appendTo(li);
+        }
         list.append(li);
+    });
+}
+
+function fileSizeText(bytes) {
+    if (bytes >= 1048576) { return (bytes / 1048576).toFixed(1) + " MiB"; }
+    if (bytes >= 1024) { return (bytes / 1024).toFixed(1) + " KiB"; }
+    return bytes + " B";
+}
+
+function deletesdfile(filename) {
+    if (!confirm("Delete '" + filename + "' from the SD card? This cannot be undone.")) {
+        return;
+    }
+
+    $.ajax({
+        type: 'POST',
+        url: '/post/deletefile',
+        data: $.param({ filename: filename }),
+        success: function (data) {
+            showSuccess();
+            // Refresh the storage page
+            $("#storage").trigger("click");
+        },
+        error: function (data) {
+            showFailure();
+        },
     });
 }
 
