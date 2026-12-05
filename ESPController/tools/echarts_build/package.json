@@ -9,6 +9,6 @@
   "devDependencies": {
     "echarts": "6.1.0",
     "esbuild": "0.28.2",
-    "terser": "5.44.0"
+    "terser": "5.51.3"
   }
 }
