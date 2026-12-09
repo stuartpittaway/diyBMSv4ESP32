@@ -614,12 +614,14 @@ void Rules::CalculateDynamicChargeVoltage(const diybms_eeprom_settings *mysettin
 /// @brief Return SoC value after applying SOCFORCELOW and SOCOVERRIDE settings
 /// @param mysettings
 /// @param realSOC True value of SoC
-/// @return SoC is rounded down to nearest integer and limits output range between 0 and 100.
+/// @return SoC is rounded to the nearest integer and limits output range between 0 and 100.
 uint16_t Rules::StateOfChargeWithRulesApplied(const diybms_eeprom_settings *mysettings, float realSOC) const
 {
     // Clamp before the cast, converting a negative or NaN float to an unsigned integer is undefined
-    const float floored = floorf(realSOC);
-    uint16_t value = (floored >= 0.0F) ? (floored > 100.0F ? (uint16_t)100 : (uint16_t)floored) : (uint16_t)0;
+    // Rounded to the nearest whole percent (99.5% -> 100%, 99.4% -> 99%).  Flooring meant 99.99% was
+    // reported as 99%, so the inverter never saw 100% even when the battery was effectively full.
+    const float rounded = roundf(realSOC);
+    uint16_t value = (rounded >= 0.0F) ? (rounded > 100.0F ? (uint16_t)100 : (uint16_t)rounded) : (uint16_t)0;
 
     // Deliberately force SoC to be reported as 2%, to trick external CANBUS devices into trickle charging (if they support it)
     if (mysettings->socforcelow)
