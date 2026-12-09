@@ -4256,11 +4256,11 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
 
   xTaskCreate(rs485_tx, "485_TX", 3196, nullptr, 1, &rs485_tx_task_handle);
   xTaskCreate(rs485_rx, "485_RX", 2940, nullptr, 1, &rs485_rx_task_handle);
-  xTaskCreate(service_rs485_transmit_q, "485_Q", 2950, nullptr, 1, &service_rs485_transmit_q_task_handle);
+  xTaskCreate(service_rs485_transmit_q, "485_Q", 2750, nullptr, 1, &service_rs485_transmit_q_task_handle);
   xTaskCreate(canbus_tx, "CAN_Tx", 3328, nullptr, 1, &canbus_tx_task_handle);
   xTaskCreate(canbus_rx, "CAN_Rx", 2950, nullptr, 1, &canbus_rx_task_handle);
   xTaskCreate(transmit_task, "Tx", 1950, nullptr, configMAX_PRIORITIES - 3, &transmit_task_handle);
-  xTaskCreate(replyqueue_task, "rxq", 4096, nullptr, configMAX_PRIORITIES - 2, &replyqueue_task_handle);
+  xTaskCreate(replyqueue_task, "rxq", 3584, nullptr, configMAX_PRIORITIES - 2, &replyqueue_task_handle);
   xTaskCreate(lazy_tasks, "lazyt", 3268, nullptr, 0, &lazy_task_handle);
 
   // Set relay defaults
@@ -4413,6 +4413,8 @@ esp_err_t diagnosticJSON(httpd_req_t *req, char buffer[], int bufferLenMax)
   diag["FreeHeap"] = ESP.getFreeHeap();
   diag["MinFreeHeap"] = ESP.getMinFreeHeap();
   diag["HeapSize"] = ESP.getHeapSize();
+  // Biggest single allocation that would succeed now - falls when the heap fragments, even if FreeHeap holds steady
+  diag["LargestFreeBlock"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   diag["SdkVersion"] = ESP.getSdkVersion();
 
   ESPCoreDumpToJSON(diag);

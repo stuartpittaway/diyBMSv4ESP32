@@ -339,27 +339,28 @@ uint32_t CurrentMonitorINA229::MilliAmpHourUsedSinceFull() const
 
 uint16_t CurrentMonitorINA229::CalculateSOC() const
 {
-    float milliamphour_in_scaled = ((float)milliamphour_in / 100.0F) * registers.charge_efficiency_factor;
-    float milliamphour_batterycapacity = 1000.0F * (uint32_t)registers.batterycapacity_amphour;
-    float difference = milliamphour_in_scaled - (float)milliamphour_out;
+    // Use double: milliamphour_in is ~28 million for a 280Ah battery, beyond what a float holds exactly,
+    // and the old float maths + truncation left a freshly reset (100%) battery showing 99.99% or less.
+    const double milliamphour_in_scaled = ((double)milliamphour_in / 100.0) * (double)registers.charge_efficiency_factor;
+    const double milliamphour_batterycapacity = 1000.0 * (double)(uint32_t)registers.batterycapacity_amphour;
+    const double difference = milliamphour_in_scaled - (double)milliamphour_out;
 
-    float answer = 100 * (difference / milliamphour_batterycapacity);
-    if (answer < 0)
+    if (milliamphour_batterycapacity <= 0 || difference < 0)
     {
         // We have taken more out of the battery than put in, so must be zero SoC (or more likely out of calibration)
         return 0;
     }
 
-    // Store result as fixed point decimal
-    uint16_t SOC = 100 * answer;
+    // Store result as fixed point decimal, rounded to nearest
+    const double answer = 10000.0 * (difference / milliamphour_batterycapacity);
 
-    // Add a hard upper limit 999.99%
-    if (SOC > 99999)
+    // Hard upper limit (uint16_t holds at most 655.35%)
+    if (answer >= 65535.0)
     {
-        SOC = (uint16_t)99999;
+        return (uint16_t)65535;
     }
 
-    return SOC;
+    return (uint16_t)(answer + 0.5);
 }
 
 void CurrentMonitorINA229::CalculateAmpHourCounts()

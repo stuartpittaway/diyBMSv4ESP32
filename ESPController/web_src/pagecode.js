@@ -2105,6 +2105,7 @@ $(function () {
 
                 $("#MinFreeHeap").html(data.diagnostic.MinFreeHeap);
                 $("#FreeHeap").html(data.diagnostic.FreeHeap);
+                $("#LargestFreeBlock").html(data.diagnostic.LargestFreeBlock);
                 $("#HeapSize").html(data.diagnostic.HeapSize);
                 $("#SdkVersion").html(data.diagnostic.SdkVersion);
                 $("#NumberRunningTasks").html(data.diagnostic.numtasks);
