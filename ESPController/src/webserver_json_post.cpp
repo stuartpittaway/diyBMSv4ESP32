@@ -240,7 +240,7 @@ esp_err_t post_savesetting_json_handler(httpd_req_t *req, bool urlEncoded)
     {
         auto m = (uint8_t)tempVariable;
 
-        if (m > maximum_controller_cell_modules)
+        if (m >= maximum_controller_cell_modules)
         {
             // request->send(500, "text/plain", "Wrong parameters");
             ESP_LOGE(TAG, "Invalid module %u", m);
@@ -983,6 +983,7 @@ esp_err_t post_avrprog_json_handler(httpd_req_t *req, bool urlEncoded)
         if (error != DeserializationError::Ok)
         {
             ESP_LOGE(TAG, "Error deserialize Json");
+            file.close();
             return SendFailure(req);
         }
         else
@@ -994,9 +995,10 @@ esp_err_t post_avrprog_json_handler(httpd_req_t *req, bool urlEncoded)
 
             int arraySize = jsonmanifest["avrprog"].size();
 
-            if (filenumber > arraySize)
+            if (filenumber < 0 || filenumber >= arraySize)
             {
-                ESP_LOGE(TAG, "Index outsize array %i > %i", filenumber, arraySize);
+                ESP_LOGE(TAG, "Index outsize array %i >= %i", filenumber, arraySize);
+                file.close();
                 return SendFailure(req);
             }
 
