@@ -94,6 +94,17 @@ AVRISP_PROGRAMMER_RESULT AVRISP_PROGRAMMER::ProgramAVRDevice(void (*avrprogramme
     _spi->setFrequency(_freq);
     _spi->beginTransaction(SPISettings(_freq, MSBFIRST, SPI_MODE0));
 
+    struct SpiProgGuard
+    {
+        SPIClass *spi;
+        AVRISP_PROGRAMMER *self;
+        ~SpiProgGuard()
+        {
+            spi->endTransaction();
+            self->avr_reset_target(false);
+        }
+    } spiGuard{_spi, this};
+
     avr_reset_target(true);
 
     digitalWrite(_spiClockGPIO, LOW);
@@ -283,12 +294,6 @@ AVRISP_PROGRAMMER_RESULT AVRISP_PROGRAMMER::ProgramAVRDevice(void (*avrprogramme
     {
         return AVRISP_PROGRAMMER_RESULT::FAIL_PROG_FUSE;
     }
-
-    //Exit programming mode
-
-    _spi->endTransaction();
-
-    avr_reset_target(false);
 
     ESP_LOGI(TAG, "Complete");
     return AVRISP_PROGRAMMER_RESULT::SUCCESS;
