@@ -668,10 +668,10 @@ void log_current_data_to_sdcard(const std::string &cmon_filename, const tm &time
             log_current_data_to_sdcard(cmon_filename, timeinfo);
 
           } // end of logging for current monitor
-        }
 
-        // Must be the last thing...
-        hal.ReleaseVSPIMutex();
+          // Must be the last thing...
+          hal.ReleaseVSPIMutex();
+        }
       }
       else
       {
