@@ -415,7 +415,10 @@ bool Rules::IsChargeAllowed(const diybms_eeprom_settings *mysettings)
     if ((highestBankVoltage / 100) > mysettings->chargevolt)
         return false;
 
-    // Individual cell over voltage
+    // Individual cell over voltage (with hysteresis via ModuleOverVoltage rule)
+    if (ruleOutcome(Rule::ModuleOverVoltage))
+        return false;
+
     if (highestCellVoltage > mysettings->cellmaxmv)
         return false;
 
@@ -451,7 +454,10 @@ bool Rules::IsDischargeAllowed(const diybms_eeprom_settings *mysettings)
     if ((lowestBankVoltage / 100) < mysettings->dischargevolt)
         return false;
 
-    // Individual cell under voltage
+    // Individual cell under voltage (with hysteresis via ModuleUnderVoltage rule)
+    if (ruleOutcome(Rule::ModuleUnderVoltage))
+        return false;
+
     if (lowestCellVoltage < mysettings->cellminmv)
         return false;
 
