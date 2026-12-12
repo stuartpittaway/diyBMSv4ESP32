@@ -368,7 +368,7 @@ esp_err_t content_handler_coredumpdownloadfile(httpd_req_t *req)
       // Stream it out...
 
       int16_t toRead;
-      for (int16_t i = 0; i < (size / 256) + 1; i++)
+      for (int32_t i = 0; i * 256 < size; i++)
       {
         toRead = (size - i * 256) > 256 ? 256 : (size - i * 256);
 
@@ -379,7 +379,7 @@ esp_err_t content_handler_coredumpdownloadfile(httpd_req_t *req)
           break;
         }
 
-        ESP_ERROR_CHECK_WITHOUT_ABORT(httpd_resp_send_chunk(req, httpbuf, 256));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(httpd_resp_send_chunk(req, httpbuf, toRead));
       }
 
       // The core dump is left in flash, it is erased separately (POST /post/erasecoredump)
@@ -440,10 +440,8 @@ esp_err_t content_handler_downloadfile(httpd_req_t *req)
     }
 
     // Prepend a / character to front of filename
-    memset(buf, 0, sizeof(buf));
-    buf[0] = '/';
-    strcat(buf, file);
-    strncpy(file, buf, sizeof(file));
+    snprintf(buf, sizeof(buf), "/%s", file);
+    snprintf(file, sizeof(file), "%s", buf);
 
     ESP_LOGI(TAG, "Download %s from %s", file, type);
 
@@ -497,7 +495,7 @@ esp_err_t content_handler_identifymodule(httpd_req_t *req)
       {
         c = (uint8_t)atoi(param);
 
-        if (c <= mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules)
+        if (c < mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules && c < maximum_controller_cell_modules)
         {
           valid = true;
         }
@@ -539,7 +537,7 @@ esp_err_t content_handler_modules(httpd_req_t *req)
 
         // ESP_LOGI(TAG, "Found URL query parameter => query1=%s (%u)", param, c);
 
-        if (c <= mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules)
+        if (c < mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules && c < maximum_controller_cell_modules)
         {
           valid = true;
         }
@@ -1118,7 +1116,7 @@ esp_err_t content_handler_monitor2(httpd_req_t *req)
 
   bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "],");
 
-  bufferused += snprintf(&httpbuf[bufferused], BUFSIZE, "\"errors\":[");
+  bufferused += snprintf(&httpbuf[bufferused], BUFSIZE - bufferused, "\"errors\":[");
   int count = 0;
   for (auto v : rules.ErrorCodes)
   {

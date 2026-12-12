@@ -49,7 +49,7 @@ bool getPostDataIntoBuffer(httpd_req_t *req)
      * In case of string data, null termination will be absent, and
      * content length would give length of string */
 
-    if (req->content_len > sizeof(httpbuf))
+    if (req->content_len >= sizeof(httpbuf))
     {
         ESP_LOGE(TAG, "Buffer not large enough %u", req->content_len);
         return false;
