@@ -296,8 +296,8 @@ void BalanceTimer()
   {
     InterruptCounter = 0;
   }
-  // Switch the load on if the counter is below the SETPOINT
-  if (InterruptCounter <= PP.PWMSetPoint)
+  // Switch the load on if the counter is below the SETPOINT (0 = always off, 255 = always on)
+  if (InterruptCounter < PP.PWMSetPoint)
   {
     // Enable the pin
     diyBMSHAL::DumpLoadOn();
@@ -313,27 +313,30 @@ void BalanceTimer()
     diyBMSHAL::DumpLoadOff();
   }
 
-  if (PulsePeriod == 1000 && OnPulseCount != 0)
+  if (PulsePeriod >= 1000)
   {
-    // Floats are not good on ATTINY/8bit controllers, need to look at moving to
-    // fixed decimal/integer calculations
+    if (OnPulseCount != 0)
+    {
+      // Floats are not good on ATTINY/8bit controllers, need to look at moving to
+      // fixed decimal/integer calculations
 
-    // CellVoltage is in millivolts, so we get milli-amp current reading out.
-    // For example 4000mV / 4.4R = 909.0909mA
-    float CurrentmA = ((float)PP.CellVoltage() / (float)LOAD_RESISTANCE);
+      // CellVoltage is in millivolts, so we get milli-amp current reading out.
+      // For example 4000mV / 4.4R = 909.0909mA
+      float CurrentmA = ((float)PP.CellVoltage() / (float)LOAD_RESISTANCE);
 
-    // Scale down to the number of "ON" pulses
-    // Assuming 100% on, 909.0909mA * (1000/1000) * 0.0002777 = 0.2525 milli amp
-    // hours (or 0.000252 amp hours)
-    float milliAmpHours =
-        (CurrentmA * ((float)OnPulseCount / (float)1000.0)) * (1.0 / 3600.0);
+      // Scale down to the number of "ON" pulses
+      // Assuming 100% on, 909.0909mA * (1000/1000) * 0.0002777 = 0.2525 milli amp
+      // hours (or 0.000252 amp hours)
+      float milliAmpHours =
+          (CurrentmA * ((float)OnPulseCount / (float)1000.0)) * (1.0 / 3600.0);
 
-    // 0.2525 * 3600 / 1000 = 0.909Ah
+      // 0.2525 * 3600 / 1000 = 0.909Ah
 
-    // Keep running total
-    PP.MilliAmpHourBalanceCounter += milliAmpHours;
+      // Keep running total
+      PP.MilliAmpHourBalanceCounter += milliAmpHours;
 
-    OnPulseCount = 0;
+      OnPulseCount = 0;
+    }
     PulsePeriod = 0;
   }
 }
