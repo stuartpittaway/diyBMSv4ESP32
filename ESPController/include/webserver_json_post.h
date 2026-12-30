@@ -9,6 +9,8 @@
 
 esp_err_t save_data_handler(httpd_req_t *req);
 
+extern uint8_t TotalNumberOfCells();
+extern void ResetCurrentMonitorReadings();
 extern diybms_eeprom_settings mysettings;
 extern PacketRequestGenerator prg;
 extern PacketReceiveProcessor receiveProc;

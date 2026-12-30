@@ -349,41 +349,72 @@ uint8_t HAL_ESP32::ReadTCA9534InputRegisters()
     return TCA9534APWR_Input;
 }
 
-void HAL_ESP32::WriteTCA6416OutputState()
+esp_err_t HAL_ESP32::WriteTCA6416OutputState()
 {
     // Emulate the 9534 + 6408 and set the state on the 16 bit output
-    TCA6416_Output_Pins = ((uint16_t)TCA9534APWR_Output_Pins << 8) | TCA6408_Output_Pins;
-    ESP_ERROR_CHECK_WITHOUT_ABORT(write16bitWord(I2C_NUM_0, TCA6416_ADDRESS, TCA6416_OUTPUT, TCA6416_Output_Pins));
-
-    // Update the "slave" pins to emulate those devices being installed
-    TCA6408_Output_Pins = TCA6416_Output_Pins & 0x00FF;
-    TCA9534APWR_Output_Pins = (TCA6416_Output_Pins >> 8) & 0x00FF;
+    const uint16_t outputPins = ((uint16_t)TCA9534APWR_Output_Pins << 8) | TCA6408_Output_Pins;
+    return ESP_ERROR_CHECK_WITHOUT_ABORT(write16bitWord(I2C_NUM_0, TCA6416_ADDRESS, TCA6416_OUTPUT, outputPins));
 }
 
-void HAL_ESP32::WriteTCA9534APWROutputState()
+esp_err_t HAL_ESP32::WriteTCA9534APWROutputState()
 {
     if (TCA6416_Fitted)
     {
-        WriteTCA6416OutputState();
+        return WriteTCA6416OutputState();
     }
-    else
-    {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(writeByte(I2C_NUM_0, TCA9534APWR_ADDRESS, TCA9534APWR_OUTPUT, TCA9534APWR_Output_Pins));
-    }
+
+    return ESP_ERROR_CHECK_WITHOUT_ABORT(writeByte(I2C_NUM_0, TCA9534APWR_ADDRESS, TCA9534APWR_OUTPUT, TCA9534APWR_Output_Pins));
 }
-void HAL_ESP32::WriteTCA6408OutputState()
+
+esp_err_t HAL_ESP32::WriteTCA6408OutputState()
 {
     if (TCA6416_Fitted)
     {
-        WriteTCA6416OutputState();
+        return WriteTCA6416OutputState();
     }
-    else
-    {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(writeByte(I2C_NUM_0, TCA6408_ADDRESS, TCA6408_OUTPUT, TCA6408_Output_Pins));
-    }
+
+    return ESP_ERROR_CHECK_WITHOUT_ABORT(writeByte(I2C_NUM_0, TCA6408_ADDRESS, TCA6408_OUTPUT, TCA6408_Output_Pins));
 }
 
-void HAL_ESP32::SetOutputState(uint8_t outputId, RelayState state)
+// Several tasks (rules, timers, packet processing) change relays and LEDs, which share the same output
+// register on the TCA6416.  The mutex must be held from changing the pins until they are written,
+// otherwise a task can write an old copy of the pins and undo a relay change made by another task.
+// Longer than the worst case i2c write (100ms for i2c mutex + 100ms for the transfer)
+static constexpr TickType_t OUTPUT_PINS_MUTEX_WAIT = pdMS_TO_TICKS(500);
+
+// Change only the pins in "mask" to "value", and write to the device
+esp_err_t HAL_ESP32::UpdateTCA6408Outputs(uint8_t mask, uint8_t value)
+{
+    if (xOutputPinsMutex == NULL || xSemaphoreTake(xOutputPinsMutex, OUTPUT_PINS_MUTEX_WAIT) == pdFALSE)
+    {
+        ESP_LOGE(TAG, "Unable to get output pins mutex");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    TCA6408_Output_Pins = (TCA6408_Output_Pins & ~mask) | (value & mask);
+    const esp_err_t result = WriteTCA6408OutputState();
+
+    xSemaphoreGive(xOutputPinsMutex);
+    return result;
+}
+
+// Change only the pins in "mask" to "value", and write to the device
+esp_err_t HAL_ESP32::UpdateTCA9534APWROutputs(uint8_t mask, uint8_t value)
+{
+    if (xOutputPinsMutex == NULL || xSemaphoreTake(xOutputPinsMutex, OUTPUT_PINS_MUTEX_WAIT) == pdFALSE)
+    {
+        ESP_LOGE(TAG, "Unable to get output pins mutex");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    TCA9534APWR_Output_Pins = (TCA9534APWR_Output_Pins & ~mask) | (value & mask);
+    const esp_err_t result = WriteTCA9534APWROutputState();
+
+    xSemaphoreGive(xOutputPinsMutex);
+    return result;
+}
+
+esp_err_t HAL_ESP32::SetOutputState(uint8_t outputId, RelayState state)
 {
     ESP_LOGD(TAG, "SetOutputState %u=%u", outputId, state);
 
@@ -392,21 +423,19 @@ void HAL_ESP32::SetOutputState(uint8_t outputId, RelayState state)
     // P5 = RELAY2 (outputId=1)
     // P6 = RELAY3_SSR (outputId=2)
     // P7 = RELAY4_SSR (outputId=3)
-    if (outputId <= 3)
+    if (outputId > 3)
     {
-        uint8_t bit = outputId + 4;
-        TCA6408_Output_Pins = (state == RelayState::RELAY_ON) ? (TCA6408_Output_Pins | (1 << bit)) : (TCA6408_Output_Pins & ~(1 << bit));
-        WriteTCA6408OutputState();
+        return ESP_ERR_INVALID_ARG;
     }
+
+    const uint8_t mask = 1 << (outputId + 4);
+    return UpdateTCA6408Outputs(mask, (state == RelayState::RELAY_ON) ? mask : 0);
 }
 
 void HAL_ESP32::Led(uint8_t bits)
 {
-    // Clear LED pins
-    TCA9534APWR_Output_Pins = TCA9534APWR_Output_Pins & B11111000;
-    // Set on
-    TCA9534APWR_Output_Pins = TCA9534APWR_Output_Pins | (bits & B00000111);
-    WriteTCA9534APWROutputState();
+    // Lowest 3 bits are the LED pins
+    UpdateTCA9534APWROutputs(B00000111, bits);
 }
 
 void HAL_ESP32::ConfigureCAN(uint16_t canbusbaudrate) const
@@ -472,30 +501,14 @@ void HAL_ESP32::CANBUSEnable(bool value)
     // Pin P5
     // Low = Normal mode
     // High = Silent
-    TCA9534APWR_Output_Pins = TCA9534APWR_Output_Pins & B11011111;
-
-    if (value == false)
-    {
-        // Set on
-        TCA9534APWR_Output_Pins = TCA9534APWR_Output_Pins | B00100000;
-    }
-
-    WriteTCA9534APWROutputState();
+    UpdateTCA9534APWROutputs(B00100000, value ? 0 : B00100000);
 }
 
 // Control TFT backlight LED
 void HAL_ESP32::TFTScreenBacklight(bool value)
 {
-    // Clear LED pins
-    TCA9534APWR_Output_Pins = TCA9534APWR_Output_Pins & B11110111;
-
-    if (value == true)
-    {
-        // Set on
-        TCA9534APWR_Output_Pins = TCA9534APWR_Output_Pins | B00001000;
-    }
-
-    WriteTCA9534APWROutputState();
+    // Pin P3
+    UpdateTCA9534APWROutputs(B00001000, value ? B00001000 : 0);
 }
 
 void HAL_ESP32::ConfigurePins()
@@ -610,7 +623,8 @@ void HAL_ESP32::ConfigureI2C(void (*TCA6408Interrupt)(void), void (*TCA9534AInte
         ReadTCA6416InputRegisters();
 
         // All off
-        TCA6416_Output_Pins = 0;
+        TCA6408_Output_Pins = 0;
+        TCA9534APWR_Output_Pins = 0;
         WriteTCA6416OutputState();
 
         /*

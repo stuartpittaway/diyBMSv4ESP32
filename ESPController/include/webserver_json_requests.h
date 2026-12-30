@@ -26,13 +26,14 @@ esp_err_t api_handler(httpd_req_t *req);
 esp_err_t content_handler_downloadfile(httpd_req_t *req);
 esp_err_t ha_handler(httpd_req_t *req);
 
-esp_err_t SendFileInChunks(httpd_req_t *req, FS &filesystem, const char *filename);
+esp_err_t SendFileInChunks(httpd_req_t *req, FS &filesystem, const char *filename, bool isSDCard);
 int fileSystemListDirectory(char *buffer, size_t bufferLen, fs::FS &fs, const char *dirname, uint8_t levels);
 
 extern diybms_eeprom_settings mysettings;
 extern PacketRequestGenerator prg;
 extern PacketReceiveProcessor receiveProc;
 extern HAL_ESP32 hal;
+extern uint8_t TotalNumberOfCells();
 extern fs::SDFS SD;
 
 extern TaskHandle_t avrprog_task_handle;

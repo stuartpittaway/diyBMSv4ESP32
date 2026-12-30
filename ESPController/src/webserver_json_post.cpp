@@ -238,16 +238,16 @@ esp_err_t post_savesetting_json_handler(httpd_req_t *req, bool urlEncoded)
 
     if (GetKeyValue(httpbuf, "m", &tempVariable, urlEncoded))
     {
-        auto m = (uint8_t)tempVariable;
-
-        if (m > maximum_controller_cell_modules)
+        // Check before converting to uint8_t, otherwise 256 would become module zero
+        if (tempVariable >= TotalNumberOfCells())
         {
             // request->send(500, "text/plain", "Wrong parameters");
-            ESP_LOGE(TAG, "Invalid module %u", m);
+            ESP_LOGE(TAG, "Invalid module %u", tempVariable);
             return httpd_resp_send_500(req);
         }
         else
         {
+            auto m = (uint8_t)tempVariable;
 
             if (cmi[m].ChangesProhibited)
             {
@@ -1040,6 +1040,10 @@ esp_err_t post_avrprog_json_handler(httpd_req_t *req, bool urlEncoded)
 
 esp_err_t post_savecurrentmon_json_handler(httpd_req_t *req, bool urlEncoded)
 {
+    // Clear out the values, they may be from a different device. This also restarts the "not responding"
+    // timeout before monitoring is enabled, so the rules don't raise an error before the first reading.
+    ResetCurrentMonitorReadings();
+
     mysettings.currentMonitoringEnabled = false;
     if (GetKeyValue(httpbuf, "CurrentMonEnabled", &mysettings.currentMonitoringEnabled, urlEncoded))
     {
@@ -1057,9 +1061,7 @@ esp_err_t post_savecurrentmon_json_handler(httpd_req_t *req, bool urlEncoded)
 
     if (mysettings.currentMonitoringEnabled == false)
     {
-        // Switch off current monitor, clear out the values
-        memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-        currentMonitor.validReadings = false;
+        // Switch off current monitor
         mysettings.currentMonitoringDevice = CurrentMonitorDevice::DIYBMS_CURRENT_MON_MODBUS;
         mysettings.currentMonitoringModBusAddress = 90;
     }

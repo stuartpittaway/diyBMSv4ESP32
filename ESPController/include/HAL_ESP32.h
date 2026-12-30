@@ -90,10 +90,13 @@ public:
         xDisplayMutex = xSemaphoreCreateMutex();
         xi2cMutex = xSemaphoreCreateMutex();
         RS485Mutex = xSemaphoreCreateMutex();
+        xOutputPinsMutex = xSemaphoreCreateMutex();
     }
 
     void ConfigureI2C(void (*TCA6408Interrupt)(void), void (*TCA9534AInterrupt)(void), void (*TCA6416Interrupt)(void));
-    void SetOutputState(uint8_t outputId, RelayState state);
+    /// @brief Switch a relay output
+    /// @return ESP_OK only if the I/O expander accepted the new state
+    esp_err_t SetOutputState(uint8_t outputId, RelayState state);
     uint8_t ReadTCA6408InputRegisters();
     uint8_t ReadTCA9534InputRegisters();
     uint16_t ReadTCA6416InputRegisters();
@@ -137,6 +140,9 @@ private:
     SemaphoreHandle_t xDisplayMutex = NULL;
     SemaphoreHandle_t xi2cMutex = NULL;
     SemaphoreHandle_t RS485Mutex = NULL;
+    // Guards the *_Output_Pins variables, from changing them until they are written to the I/O expander.
+    // Always taken before xi2cMutex.
+    SemaphoreHandle_t xOutputPinsMutex = NULL;
 
     // Input pin state for TCA9534
     uint8_t TCA9534APWR_Input;
@@ -149,8 +155,6 @@ private:
     uint8_t TCA9534APWR_Output_Pins;
     // Output pin state for TCA6408
     uint8_t TCA6408_Output_Pins;
-    // Output pin state for TCA6416
-    uint16_t TCA6416_Output_Pins;
 
     esp_err_t writeByte(i2c_port_t i2c_num, uint8_t dev, uint8_t reg, uint8_t data);
     uint8_t readByte(i2c_port_t i2c_num, uint8_t dev, uint8_t reg);
@@ -159,9 +163,11 @@ private:
     uint16_t read16bitWord(i2c_port_t i2c_num, uint8_t dev, uint8_t reg);
     esp_err_t Testi2cAddress(i2c_port_t port, uint8_t address);
 
-    void WriteTCA6408OutputState();
-    void WriteTCA9534APWROutputState();
-    void WriteTCA6416OutputState();
+    esp_err_t WriteTCA6408OutputState();
+    esp_err_t WriteTCA9534APWROutputState();
+    esp_err_t WriteTCA6416OutputState();
+    esp_err_t UpdateTCA6408Outputs(uint8_t mask, uint8_t value);
+    esp_err_t UpdateTCA9534APWROutputs(uint8_t mask, uint8_t value);
 };
 
 #endif

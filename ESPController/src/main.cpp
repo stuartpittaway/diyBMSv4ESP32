@@ -283,7 +283,8 @@ void SetupRS485()
   };
 
   // Configure UART parameters
-  ESP_ERROR_CHECK(uart_param_config(rs485_uart_num, &uart_config));
+  // Don't abort here - these are user settings, so a bad value would cause a permanent boot loop
+  ESP_ERROR_CHECK_WITHOUT_ABORT(uart_param_config(rs485_uart_num, &uart_config));
 
   // Set UART1 pins(TX: IO23, RX: I022, RTS: IO18, CTS: Not used)
   ESP_ERROR_CHECK(uart_set_pin(rs485_uart_num, RS485_TX, RS485_RX, RS485_ENABLE, UART_PIN_NO_CHANGE));
@@ -668,10 +669,10 @@ void log_current_data_to_sdcard(const std::string &cmon_filename, const tm &time
             log_current_data_to_sdcard(cmon_filename, timeinfo);
 
           } // end of logging for current monitor
-        }
 
-        // Must be the last thing...
-        hal.ReleaseVSPIMutex();
+          // Must be the last thing...
+          hal.ReleaseVSPIMutex();
+        }
       }
       else
       {
@@ -1045,7 +1046,9 @@ void SetControllerState(ControllerState newState)
 uint16_t minutesSinceMidnight()
 {
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo))
+  // Don't use the default timeout, it blocks for 5 seconds when the clock isn't set (no NTP),
+  // which would delay every run of the rules
+  if (!getLocalTime(&timeinfo, 1))
   {
     return 0;
   }
@@ -1421,6 +1424,8 @@ void ProcessRules()
 
 void pulse_relay_off(const TimerHandle_t)
 {
+  bool retry = false;
+
   for (int8_t y = 0; y < RELAY_TOTAL; y++)
   {
     if (previousRelayPulse[y])
@@ -1428,10 +1433,26 @@ void pulse_relay_off(const TimerHandle_t)
       // We now need to rapidly turn off the relay after a fixed period of time (pulse mode)
       // However we leave the relay and previousRelayState looking like the relay has triggered (it has!)
       // to prevent multiple pulses being sent on each rule refresh
-      hal.SetOutputState(y, RelayState::RELAY_OFF);
-
-      previousRelayPulse[y] = false;
+      if (hal.SetOutputState(y, RelayState::RELAY_OFF) == ESP_OK)
+      {
+        previousRelayPulse[y] = false;
+      }
+      else
+      {
+        ESP_LOGE(TAG, "Relay %i pulse off failed, will retry", y);
+        retry = true;
+      }
     }
+  }
+
+  if (retry)
+  {
+    // Try again after another timer period (never block inside a timer callback)
+    if (xTimerStart(pulse_relay_off_timer, 0) != pdPASS)
+    {
+      ESP_LOGE(TAG, "Pulse timer start error");
+    }
+    return;
   }
 
   // Fire task to record state of outputs to SD Card
@@ -1491,10 +1512,26 @@ void pulse_relay_off(const TimerHandle_t)
       if (previousRelayState[n] != relay[n])
       {
         ESP_LOGI(TAG, "Set relay %i=%i", n, relay[n] == RelayState::RELAY_ON ? 1 : 0);
-        changes++;
 
         // This would be better if we worked out the bit pattern first and then just submitted that as a single i2c read/write transaction
-        hal.SetOutputState(n, relay[n]);
+        const bool relayWritten = hal.SetOutputState(n, relay[n]) == ESP_OK;
+
+        if (mysettings.relaytype[n] == RELAY_PULSE)
+        {
+          // Even if the write reported a failure the relay may have switched, so always end the pulse
+          previousRelayPulse[n] = true;
+          firePulse = true;
+          ESP_LOGI(TAG, "Relay %i PULSED", n);
+        }
+
+        if (!relayWritten)
+        {
+          // Leave previousRelayState alone, so this is tried again on the next loop
+          ESP_LOGE(TAG, "Relay %i write failed, will retry", n);
+          continue;
+        }
+
+        changes++;
 
         // Record the previous state of the relay, to use on the next loop to prevent chatter
         previousRelayState[n] = relay[n];
@@ -1510,13 +1547,6 @@ void pulse_relay_off(const TimerHandle_t)
           // switches the output off again a moment later.  The change back to off does nothing
           // at the output, so it is not recorded.
           eventlog.Add(EventType::RelayChanged, n, 2, 0, EVENT_NO_MEASUREMENT, relayCause[n]);
-        }
-
-        if (mysettings.relaytype[n] == RELAY_PULSE)
-        {
-          previousRelayPulse[n] = true;
-          firePulse = true;
-          ESP_LOGI(TAG, "Relay %i PULSED", n);
         }
       }
     }
@@ -2006,6 +2036,17 @@ uint8_t SetMobusRegistersFromFloat(uint8_t *cmd, uint8_t ptr, float value)
   return ptr;
 }
 
+// Clear all current monitor values after its settings change.
+// The timestamp is set to now, as zero looks like the monitor stopped responding a long time ago
+// and ProcessRules would raise a communications error and BMSError until the next reading arrives.
+void ResetCurrentMonitorReadings()
+{
+  SharedDataLock lock;
+  memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
+  currentMonitor.validReadings = false;
+  currentMonitor.timestamp = esp_timer_get_time();
+}
+
 void PZEM017_SetShuntType(uint8_t modbusAddress, uint16_t shuntMaxCurrent)
 {
   // Default 100A
@@ -2045,11 +2086,7 @@ void PZEM017_SetShuntType(uint8_t modbusAddress, uint16_t shuntMaxCurrent)
   xQueueSend(rs485_transmit_q_handle, &cmd, portMAX_DELAY);
 
   // Zero all data
-  {
-    SharedDataLock lock;
-    memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-    currentMonitor.validReadings = false;
-  }
+  ResetCurrentMonitorReadings();
 }
 
 void PZEM017_SetDeviceAddress(uint8_t newAddress)
@@ -2075,11 +2112,7 @@ void PZEM017_SetDeviceAddress(uint8_t newAddress)
   ESP_LOGD(TAG, "Sent PZEM_017 change address");
 
   // Zero all data
-  {
-    SharedDataLock lock;
-    memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-    currentMonitor.validReadings = false;
-  }
+  ResetCurrentMonitorReadings();
   xQueueSend(rs485_transmit_q_handle, &cmd, portMAX_DELAY);
 }
 
@@ -2582,11 +2615,7 @@ void CurrentMonitorSetAdvancedSettings(currentmonitoring_struct newvalues)
   ESP_LOGD(TAG, "Advanced save settings");
 
   // Zero all data
-  {
-    SharedDataLock lock;
-    memset(&currentMonitor, 0, sizeof(currentmonitoring_struct));
-    currentMonitor.validReadings = false;
-  }
+  ResetCurrentMonitorReadings();
 }
 
 // Swap the two 16 bit words in a 32bit word
@@ -3850,24 +3879,33 @@ bool AreWifiConfigurationsTheSame(const wifi_eeprom_settings *a, const wifi_eepr
 bool LoadWiFiConfigFromSDCard(const bool existingConfigValid)
 {
   JsonDocument json;
-  DeserializationError error;
+  // The default constructor leaves the value uninitialised, so always start with an error
+  DeserializationError error = DeserializationError::EmptyInput;
 
   if (!_sd_card_installed)
     return false;
 
   ESP_LOGI(TAG, "Checking for %s", wificonfigfilename.c_str());
 
-  if (hal.GetVSPIMutex())
-  {
-    if (SD.exists(wificonfigfilename.c_str()))
-    {
-      ESP_LOGD(TAG, "Found file %s", wificonfigfilename.c_str());
+  if (!hal.GetVSPIMutex())
+    return false;
 
-      File file = SD.open(wificonfigfilename.c_str());
-      error = deserializeJson(json, file);
-      file.close();
-    }
-    hal.ReleaseVSPIMutex();
+  const bool fileExists = SD.exists(wificonfigfilename.c_str());
+  if (fileExists)
+  {
+    ESP_LOGD(TAG, "Found file %s", wificonfigfilename.c_str());
+
+    File file = SD.open(wificonfigfilename.c_str());
+    error = deserializeJson(json, file);
+    file.close();
+  }
+  hal.ReleaseVSPIMutex();
+
+  if (!fileExists)
+  {
+    // Nothing to do, this is normal
+    ESP_LOGI(TAG, "%s not found", wificonfigfilename.c_str());
+    return false;
   }
 
   if (error != DeserializationError::Ok)
@@ -3879,6 +3917,13 @@ bool LoadWiFiConfigFromSDCard(const bool existingConfigValid)
   ESP_LOGD(TAG, "Deserialized %s", wificonfigfilename.c_str());
 
   JsonObject wifi = json["wifi"];
+
+  if (!wifi["ssid"].is<const char *>() || !wifi["password"].is<const char *>())
+  {
+    // Converting a missing value to a String gives the text "null", don't save that over the real settings
+    ESP_LOGE(TAG, "SSID or password missing from %s", wificonfigfilename.c_str());
+    return false;
+  }
 
   wifi_eeprom_settings _new_config;
 
@@ -4266,9 +4311,9 @@ ESP32 Chip model = %u, Rev %u, Cores=%u, Features=%u)",
   // Set relay defaults
   for (auto y = 0; y < RELAY_TOTAL; y++)
   {
-    previousRelayState[y] = mysettings.rulerelaydefault[y];
-    // Set relay defaults
-    hal.SetOutputState(y, mysettings.rulerelaydefault[y]);
+    // If the write fails use RELAY_X (unknown), so rules_task sets the relay on its first run
+    const bool relayWritten = hal.SetOutputState(y, mysettings.rulerelaydefault[y]) == ESP_OK;
+    previousRelayState[y] = relayWritten ? mysettings.rulerelaydefault[y] : RelayState::RELAY_X;
   }
   // Fire task to record state of outputs to SD Card
   xTaskNotify(output_events_task_handle, OUTPUT_EVENT_SDCARD, eSetBits);
