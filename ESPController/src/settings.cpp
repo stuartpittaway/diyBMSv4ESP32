@@ -1005,6 +1005,18 @@ static void enforceNumericLimits(diybms_eeprom_settings *settings, const diybms_
     if (settings->rs485baudrate < 300)
         settings->rs485baudrate = defaults.rs485baudrate;
 
+    if ((uint32_t)settings->rs485databits >= UART_DATA_BITS_MAX)
+        settings->rs485databits = defaults.rs485databits;
+
+    // Not a continuous range, 1 is not a valid parity
+    if (settings->rs485parity != UART_PARITY_DISABLE &&
+        settings->rs485parity != UART_PARITY_EVEN &&
+        settings->rs485parity != UART_PARITY_ODD)
+        settings->rs485parity = defaults.rs485parity;
+
+    if ((uint32_t)settings->rs485stopbits < UART_STOP_BITS_1 || (uint32_t)settings->rs485stopbits >= UART_STOP_BITS_MAX)
+        settings->rs485stopbits = defaults.rs485stopbits;
+
     if (settings->baudRate < 300)
         settings->baudRate = defaults.baudRate;
 

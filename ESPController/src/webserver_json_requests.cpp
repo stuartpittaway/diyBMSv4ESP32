@@ -300,47 +300,121 @@ esp_err_t content_handler_storage(httpd_req_t *req)
   return httpd_resp_send_chunk(req, httpbuf, 0);
 }
 
-esp_err_t SendFileInChunks(httpd_req_t *req, FS &filesystem, const char *filename)
+// Obtain the VSPI mutex (when the file system needs it), waiting a little longer than GetVSPIMutex, as
+// SD card logging of a large number of modules can keep the bus busy for a while.
+static bool LockFileSystem(bool isSDCard)
 {
+  if (!isSDCard)
+  {
+    return true;
+  }
+
+  // Up to 2 seconds
+  for (uint8_t i = 0; i < 20; i++)
+  {
+    if (hal.GetVSPIMutex())
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void UnlockFileSystem(bool isSDCard)
+{
+  if (isSDCard)
+  {
+    hal.ReleaseVSPIMutex();
+  }
+}
+
+/// @brief Send a complete file (or error) as the HTTP response
+/// @param isSDCard True if the file is on the SD card. The VSPI bus is only locked for each read and never
+/// whilst sending to the network, otherwise a slow client stops the current monitor from being read.
+/// @return anything other than ESP_OK causes the web server to close the connection
+esp_err_t SendFileInChunks(httpd_req_t *req, FS &filesystem, const char *filename, bool isSDCard)
+{
+  if (!LockFileSystem(isSDCard))
+  {
+    return httpd_resp_send_500(req);
+  }
+
+  File f;
   if (filesystem.exists(filename))
   {
-    httpd_resp_set_type(req, "application/octet-stream");
+    f = filesystem.open(filename, FILE_READ);
+  }
+  const bool opened = f;
+  const size_t fileSize = opened ? f.size() : 0;
+  UnlockFileSystem(isSDCard);
 
-    char *httpheader = nullptr;
+  if (!opened)
+  {
+    ESP_LOGE(TAG, "File not found");
+    return httpd_resp_send_404(req);
+  }
 
-    asprintf(&httpheader, "attachment; filename=\"%s\"", filename);
+  esp_err_t result = ESP_OK;
+  char *httpheader = nullptr;
 
-    if (!httpheader)
-    {
-      ESP_LOGE(TAG, "No enough memory");
-      free(httpheader);
-      return ESP_ERR_NO_MEM;
-    }
-    httpd_resp_set_hdr(req, "Content-Disposition", httpheader);
-
-    ESP_LOGD(TAG, "Stream file %s", filename);
-    File f = filesystem.open(filename, FILE_READ);
-
-    size_t bytesRead = 0;
-    do
-    {
-      bytesRead = f.read((uint8_t *)httpbuf, BUFSIZE);
-      if (bytesRead > 0)
-      {
-        ESP_LOGD(TAG, "Stream chunk %i", bytesRead);
-        ESP_ERROR_CHECK_WITHOUT_ABORT(httpd_resp_send_chunk(req, httpbuf, bytesRead));
-      }
-    } while (bytesRead == BUFSIZE);
-    f.close();
-
-    free(httpheader);
-    return ESP_OK;
+  if (asprintf(&httpheader, "attachment; filename=\"%s\"", filename) < 0)
+  {
+    ESP_LOGE(TAG, "Not enough memory");
+    httpheader = nullptr;
+    result = ESP_ERR_NO_MEM;
   }
   else
   {
-    ESP_LOGE(TAG, "File not found");
-    return ESP_ERR_NOT_FOUND;
+    httpd_resp_set_type(req, "application/octet-stream");
+    // This only stores the pointer, so httpheader must exist until the response is sent
+    httpd_resp_set_hdr(req, "Content-Disposition", httpheader);
   }
+
+  ESP_LOGD(TAG, "Stream file %s", filename);
+
+  size_t totalSent = 0;
+  while (result == ESP_OK && totalSent < fileSize)
+  {
+    if (!LockFileSystem(isSDCard))
+    {
+      result = ESP_ERR_TIMEOUT;
+      break;
+    }
+    const size_t bytesRead = f.read((uint8_t *)httpbuf, std::min((size_t)BUFSIZE, fileSize - totalSent));
+    UnlockFileSystem(isSDCard);
+
+    if (bytesRead == 0 || bytesRead > BUFSIZE)
+    {
+      // Read failure, for example the card has been removed
+      result = ESP_FAIL;
+      break;
+    }
+
+    // Stop on the first error, the client has gone away
+    result = httpd_resp_send_chunk(req, httpbuf, bytesRead);
+    totalSent += bytesRead;
+  }
+
+  // Closing the file also uses the bus
+  const bool locked = LockFileSystem(isSDCard);
+  f.close();
+  if (locked)
+  {
+    UnlockFileSystem(isSDCard);
+  }
+
+  if (result == ESP_OK)
+  {
+    // Indicate last chunk (zero byte length)
+    result = httpd_resp_send_chunk(req, httpbuf, 0);
+  }
+  else
+  {
+    ESP_LOGE(TAG, "Download failed %s", esp_err_to_name(result));
+  }
+
+  free(httpheader);
+  return result;
 }
 
 esp_err_t content_handler_coredumpdownloadfile(httpd_req_t *req)
@@ -450,25 +524,13 @@ esp_err_t content_handler_downloadfile(httpd_req_t *req)
     if ((strncmp(type, "sdcard", sizeof(type)) == 0) && _sd_card_installed)
     {
       // Process file from SD card
-      if (hal.GetVSPIMutex())
-      {
-        // Get the file
-        // ESP_LOGI(TAG, "Download SDCard file");
-        esp_err_t result = SendFileInChunks(req, SD, file);
-        ESP_LOGD(TAG, "Result %i", result);
-        hal.ReleaseVSPIMutex();
-        // Indicate last chunk (zero byte length)
-        return httpd_resp_send_chunk(req, httpbuf, 0);
-      }
+      return SendFileInChunks(req, SD, file, true);
     }
     else if ((strncmp(type, "flash", sizeof(type)) == 0))
     {
       // Process file from flash storage
       // ESP_LOGI(TAG, "Download FLASH file");
-      esp_err_t result = SendFileInChunks(req, LittleFS, file);
-      ESP_LOGD(TAG, "Result %i", result);
-      // Indicate last chunk (zero byte length)
-      return httpd_resp_send_chunk(req, httpbuf, 0);
+      return SendFileInChunks(req, LittleFS, file, false);
     }
     else
     {
@@ -495,10 +557,12 @@ esp_err_t content_handler_identifymodule(httpd_req_t *req)
       /* Get value of expected key from query string */
       if (httpd_query_key_value(buf, "c", param, sizeof(param)) == ESP_OK)
       {
-        c = (uint8_t)atoi(param);
+        // Check before converting to uint8_t, otherwise 256 would become module zero
+        const int module = atoi(param);
 
-        if (c <= mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules)
+        if (module >= 0 && module < TotalNumberOfCells())
         {
+          c = (uint8_t)module;
           valid = true;
         }
       }
@@ -535,12 +599,12 @@ esp_err_t content_handler_modules(httpd_req_t *req)
       /* Get value of expected key from query string */
       if (httpd_query_key_value(buf, "c", param, sizeof(param)) == ESP_OK)
       {
-        c = atoi(param);
+        // Check before converting to uint8_t, otherwise 256 would become module zero
+        const int module = atoi(param);
 
-        // ESP_LOGI(TAG, "Found URL query parameter => query1=%s (%u)", param, c);
-
-        if (c <= mysettings.totalNumberOfBanks * mysettings.totalNumberOfSeriesModules)
+        if (module >= 0 && module < TotalNumberOfCells())
         {
+          c = (uint8_t)module;
           valid = true;
         }
       }
